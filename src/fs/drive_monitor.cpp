@@ -2,13 +2,20 @@
 
 #include "fs/gio_interop.h"
 #include "fs/gio_ptr.h"
+#include "fs/location_mount.h"
+#include "fs/system_mount_monitor.h"
+#include "fs/system_mounts.h"
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <fstream>
 #include <gio/gio.h>
+#include <gio/gunixmounts.h>
 #include <map>
 #include <set>
+#include <string_view>
+#include <utility>
 
 namespace {
   // Owned references to the GVolume or GMount behind one Drive, and the device holding it.
@@ -16,16 +23,53 @@ namespace {
     luciole::GioPtr<GVolume> volume;
     luciole::GioPtr<GMount> mount;
     luciole::GioPtr<GDrive> device;
+    std::optional<luciole::MountConfiguration> systemMount = std::nullopt;
   };
 
   std::string identifier(GVolume* volume) {
-    for (const auto* kind : {G_VOLUME_IDENTIFIER_KIND_UUID, G_VOLUME_IDENTIFIER_KIND_UNIX_DEVICE}) {
+    for (const auto* kind :
+         {G_VOLUME_IDENTIFIER_KIND_UUID, G_VOLUME_IDENTIFIER_KIND_UNIX_DEVICE, G_VOLUME_IDENTIFIER_KIND_NFS_MOUNT}) {
       if (const luciole::GString value(g_volume_get_identifier(volume, kind)); value) {
         return value.get();
       }
     }
     const luciole::GString name(g_volume_get_name(volume));
     return name ? name.get() : "";
+  }
+
+  std::string_view uriScheme(const luciole::Location& location) {
+    const char* scheme = g_uri_peek_scheme(location.uri().c_str());
+    return scheme != nullptr ? std::string_view(scheme) : std::string_view{};
+  }
+
+  bool removableDeviceScheme(std::string_view scheme) {
+    return scheme == "mtp" || scheme == "gphoto2" || scheme == "afc" || scheme == "cdda" || scheme == "burn";
+  }
+
+  bool localNonNativeScheme(std::string_view scheme) {
+    return removableDeviceScheme(scheme)
+        || scheme == "archive"
+        || scheme == "admin"
+        || scheme == "computer"
+        || scheme == "trash"
+        || scheme == "recent"
+        || scheme == "localtest";
+  }
+
+  bool isRemovableDrive(GDrive* drive) {
+    if (drive == nullptr) {
+      return false;
+    }
+    if (g_drive_is_removable(drive) != FALSE || g_drive_can_stop(drive) != FALSE) {
+      return true;
+    }
+    const auto* iface = G_DRIVE_GET_IFACE(drive);
+    return (iface->is_media_removable != nullptr && g_drive_is_media_removable(drive) != FALSE)
+        || (iface->can_eject != nullptr && g_drive_can_eject(drive) != FALSE);
+  }
+
+  bool canEjectVolume(GVolume* volume) {
+    return volume != nullptr && G_VOLUME_GET_IFACE(volume)->can_eject != nullptr && g_volume_can_eject(volume) != FALSE;
   }
 
   std::string errorText(GError* error) {
@@ -39,11 +83,48 @@ namespace {
     std::getline(file, name);
     return name.empty() ? std::format("process {}", pid) : name;
   }
+
+  // The first name of a themed icon, without "-symbolic"; empty for other icons.
+  std::string themedName(GIcon* icon) {
+    if (icon == nullptr || !G_IS_THEMED_ICON(icon)) {
+      return {};
+    }
+    const auto* const* names = g_themed_icon_get_names(G_THEMED_ICON(icon));
+    if (names == nullptr || names[0] == nullptr) {
+      return {};
+    }
+    std::string name(names[0]);
+    constexpr std::string_view symbolic = "-symbolic";
+    if (name.ends_with(symbolic)) {
+      name.resize(name.size() - symbolic.size());
+    }
+    return name;
+  }
+
+  bool boundDirectory(GMount* mount) {
+    const luciole::GioPtr<GFile> root(g_mount_get_root(mount));
+    const luciole::GString path(g_file_get_path(root.get()));
+    if (!path) {
+      return false;
+    }
+    // These names also support the project's GLib 2.76 minimum.
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    GUnixMountEntry* entry = g_unix_mount_at(path.get(), nullptr);
+    const char* rootPath = entry ? g_unix_mount_get_root_path(entry) : nullptr;
+    const char* options = entry ? g_unix_mount_get_options(entry) : nullptr;
+    const bool result = rootPath && luciole::bindMount(rootPath, options ? options : "");
+    if (entry) {
+      g_unix_mount_free(entry);
+    }
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    return result;
+  }
 } // namespace
 
 struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
   // Null until start(): GIO starts the volume-monitor services synchronously.
   GioPtr<GVolumeMonitor> monitor;
+  SystemMountMonitor systemMounts;
   std::vector<Drive> drives;
   std::map<std::string, Handle> handles;
   std::function<void()> changed;
@@ -58,7 +139,8 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
          .glyph = "database",
          .root = Location::fromPath("/"),
          .removal = luciole::DriveRemoval::None,
-         .usage = std::nullopt}
+         .usage = std::nullopt,
+         .iconName = {}}
     );
   }
 
@@ -95,12 +177,66 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
         drive.key = "mount:" + drive.root->uri();
       }
     }
-    if (drive.root && !drive.root->isNative()) {
+    const GString volumeClass(
+        handle.volume ? g_volume_get_identifier(handle.volume.get(), G_VOLUME_IDENTIFIER_KIND_CLASS) : nullptr
+    );
+    const GString unixDevice(
+        handle.volume ? g_volume_get_identifier(handle.volume.get(), G_VOLUME_IDENTIFIER_KIND_UNIX_DEVICE) : nullptr
+    );
+    const GString nfsMount(
+        handle.volume ? g_volume_get_identifier(handle.volume.get(), G_VOLUME_IDENTIFIER_KIND_NFS_MOUNT) : nullptr
+    );
+    const std::string_view classValue = nfsMount ? std::string_view("network")
+        : volumeClass                            ? std::string_view(volumeClass.get())
+                                                 : std::string_view{};
+    std::optional<Location> target = drive.root;
+    if (!target && handle.volume) {
+      if (const GioPtr<GFile> activation(g_volume_get_activation_root(handle.volume.get())); activation) {
+        target = locationFromFile(activation.get());
+      }
+    }
+    const auto nativePath = target && target->isNative() ? target->nativePath() : std::nullopt;
+    const MountedFilesystem* mountedEntry =
+        nativePath ? mountedFilesystemAt(*nativePath, systemMounts.mountedFilesystems()) : nullptr;
+    const ConfiguredFilesystem* configuredEntry = !mountedEntry && device == nullptr
+        ? configuredFilesystemFor(
+              nativePath ? std::string_view(*nativePath) : std::string_view{},
+              unixDevice ? std::string_view(unixDevice.get()) : std::string_view{}, drive.label,
+              systemMounts.configuredFilesystems()
+          )
+        : nullptr;
+    drive.kind = classifyDrive({
+        .volumeClass = classValue,
+        .uriScheme = target && !target->isNative() ? uriScheme(*target) : std::string_view{},
+        .filesystemType = mountedEntry ? std::string_view(mountedEntry->type)
+            : configuredEntry          ? std::string_view(configuredEntry->type)
+                                       : std::string_view{},
+        .deviceSource = mountedEntry ? std::string_view(mountedEntry->source)
+            : unixDevice             ? std::string_view(unixDevice.get())
+            : configuredEntry        ? std::string_view(configuredEntry->source)
+                                     : std::string_view{},
+        .hasDevice = device != nullptr,
+        .removable = isRemovableDrive(device)
+            || canEjectVolume(handle.volume.get())
+            || (mount != nullptr && g_mount_can_eject(mount) != FALSE),
+    });
+    const luciole::GioPtr<GIcon> icon(
+        handle.volume ? g_volume_get_symbolic_icon(handle.volume.get())
+                      : (mount ? g_mount_get_symbolic_icon(mount) : nullptr)
+    );
+    const auto iconName = themedName(icon.get());
+    const auto kind = deviceGlyph(iconName);
+    if (!kind.empty()) {
+      drive.glyph = kind;
+    } else if (drive.kind == DriveKind::Network) {
       drive.glyph = "server";
-    } else if (device && g_drive_is_removable(device)) {
+    } else if (drive.kind == DriveKind::Removable) {
       drive.glyph = "device-usb";
     } else {
       drive.glyph = "database";
+    }
+    if (kind.empty()) {
+      drive.iconName = iconName;
     }
     handles.insert_or_assign(drive.key, std::move(handle));
     drives.push_back(std::move(drive));
@@ -111,9 +247,58 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
     drives.clear();
     handles.clear();
     addRoot();
+    std::map<std::string, Handle> systemHandles;
+    // A mount at a configured system mount path belongs to its system row, keyed by the target URI.
+    const auto systemMountUri = [&](GMount* mount) -> std::optional<std::string> {
+      const GioPtr<GFile> root(g_mount_get_root(mount));
+      const auto location = locationFromFile(root.get());
+      const bool owned = std::ranges::any_of(systemMounts.mounts(), [&](const SystemMount& candidate) {
+        return Location::fromPath(candidate.configuration.path) == location;
+      });
+      return owned ? std::optional(location.uri()) : std::nullopt;
+    };
     GList* volumes = g_volume_monitor_get_volumes(monitor.get());
     for (GList* item = volumes; item != nullptr; item = item->next) {
-      add({.volume = GioPtr<GVolume>(G_VOLUME(item->data)), .mount = nullptr, .device = nullptr});
+      GioPtr<GVolume> volume(G_VOLUME(item->data));
+      GioPtr<GMount> mount(g_volume_get_mount(volume.get()));
+      if (mount) {
+        if (auto uri = systemMountUri(mount.get())) {
+          systemHandles.emplace(
+              std::move(*uri), Handle{.volume = std::move(volume), .mount = std::move(mount), .device = nullptr}
+          );
+        } else if (!boundDirectory(mount.get())) {
+          add({.volume = std::move(volume), .mount = std::move(mount), .device = nullptr});
+        }
+        continue;
+      }
+      const GString device(g_volume_get_identifier(volume.get(), G_VOLUME_IDENTIFIER_KIND_UNIX_DEVICE));
+      const GString nfsMount(g_volume_get_identifier(volume.get(), G_VOLUME_IDENTIFIER_KIND_NFS_MOUNT));
+      const GioPtr<GFile> activation(g_volume_get_activation_root(volume.get()));
+      const GioPtr<GDrive> volumeDrive(g_volume_get_drive(volume.get()));
+      // Unmounted GVfs fstab network volumes and GLib Unix nfs4 volumes expose no path or device identifier,
+      // only their display label; GLib Unix nfs volumes report their source under NFS_MOUNT.
+      const auto matchesConfiguredSource = [&](const char* source) {
+        return source != nullptr && std::ranges::any_of(systemMounts.mounts(), [&](const auto& candidate) {
+                 return sameMountSource(candidate.configuration.source, source);
+               });
+      };
+      const bool matchesSource = matchesConfiguredSource(device.get()) || matchesConfiguredSource(nfsMount.get());
+      const GString name(g_volume_get_name(volume.get()));
+      const bool matchesUnmountedNetwork = !activation
+          && !volumeDrive
+          && !device
+          && !nfsMount
+          && name
+          && std::ranges::any_of(
+              systemMounts.mounts(), [&](const auto& candidate) { return candidate.label == name.get(); }
+          )
+          && !std::ranges::any_of(systemMounts.configuredFilesystems(), [&](const auto& entry) {
+               return entry.label == name.get() && !networkMountType(entry.type);
+             });
+      if (matchesSource || matchesUnmountedNetwork) {
+        continue;
+      }
+      add({.volume = std::move(volume), .mount = nullptr, .device = nullptr});
     }
     g_list_free(volumes);
     GList* mounts = g_volume_monitor_get_mounts(monitor.get());
@@ -121,12 +306,49 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
       GioPtr<GMount> mount(G_MOUNT(item->data));
       const GioPtr<GVolume> volume(g_mount_get_volume(mount.get()));
       if (!volume && g_mount_is_shadowed(mount.get()) == FALSE) {
-        add({.volume = nullptr, .mount = std::move(mount), .device = nullptr});
+        if (auto uri = systemMountUri(mount.get())) {
+          systemHandles.emplace(
+              std::move(*uri), Handle{.volume = nullptr, .mount = std::move(mount), .device = nullptr}
+          );
+          continue;
+        }
+        if (!boundDirectory(mount.get())) {
+          add({.volume = nullptr, .mount = std::move(mount), .device = nullptr});
+        }
       }
     }
     g_list_free(mounts);
-    // Mounted drives first, keeping GIO's order within each group; the root entry stays at the top.
+    for (const auto& mount : systemMounts.mounts()) {
+      if (!mount.visible) {
+        continue;
+      }
+      const auto target = Location::fromPath(mount.configuration.path);
+      auto key = "system-mount:" + target.uri();
+      Handle handle{.volume = nullptr, .mount = nullptr, .device = nullptr, .systemMount = mount.configuration};
+      if (const auto found = systemHandles.find(target.uri()); found != systemHandles.end()) {
+        handle.volume = std::move(found->second.volume);
+        handle.mount = std::move(found->second.mount);
+      }
+      const bool removable = !mount.configuration.automount
+          && mount.state == SystemMountState::Mounted
+          && handle.mount
+          && g_mount_can_unmount(handle.mount.get());
+      handles.emplace(key, std::move(handle));
+      drives.push_back(
+          {.key = std::move(key),
+           .label = mount.label,
+           .glyph = "server",
+           .root = mount.state == SystemMountState::Mounted ? std::optional(target) : std::nullopt,
+           .removal = removable ? DriveRemoval::Unmount : DriveRemoval::None,
+           .usage = std::nullopt,
+           .activation = mount.configuration.automount ? std::optional(target) : std::nullopt,
+           .iconName = {},
+           .kind = DriveKind::Network}
+      );
+    }
+    // Mounted entries first within each category, ordered Local -> Removable -> Network; root stays at the top.
     std::ranges::stable_partition(drives, [](const Drive& drive) { return drive.root.has_value(); });
+    std::ranges::stable_sort(drives, {}, [](const Drive& drive) { return static_cast<std::uint8_t>(drive.kind); });
     // Keep the last known usage until the next query answers, so bars do not flicker on rebuilds.
     for (auto& drive : drives) {
       const auto old = std::ranges::find(previous, drive.key, &Drive::key);
@@ -134,7 +356,7 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
         drive.usage = old->usage;
       }
     }
-    if (changed) {
+    if (drives != previous && changed) {
       changed();
     }
   }
@@ -164,13 +386,19 @@ void luciole::DriveMonitor::start() {
   }
   m_state->monitor.reset(g_volume_monitor_get());
   for (const auto* signal :
-       {"volume-added", "volume-removed", "volume-changed", "mount-added", "mount-removed", "mount-changed"}) {
+       {"volume-added", "volume-removed", "volume-changed", "mount-added", "mount-removed", "mount-changed",
+        "drive-changed"}) {
     g_signal_connect_swapped(
         m_state->monitor.get(), signal, G_CALLBACK(+[](gpointer data) { static_cast<State*>(data)->refresh(); }),
         m_state.get()
     );
   }
   m_state->refresh();
+  m_state->systemMounts.start([weak = std::weak_ptr(m_state)] {
+    if (const auto state = weak.lock()) {
+      state->refresh();
+    }
+  });
 }
 
 const std::vector<luciole::Drive>& luciole::DriveMonitor::drives() const { return m_state->drives; }
@@ -232,7 +460,7 @@ void luciole::DriveMonitor::refreshUsage() {
     }
   };
   for (const auto& drive : m_state->drives) {
-    if (!drive.root || !m_state->usagePending.insert(drive.key).second) {
+    if (drive.activation || !drive.root || !m_state->usagePending.insert(drive.key).second) {
       continue;
     }
     g_file_query_filesystem_info_async(
@@ -244,44 +472,28 @@ void luciole::DriveMonitor::refreshUsage() {
 }
 
 void luciole::DriveMonitor::mount(
-    const std::string& key, std::function<void(std::optional<Location>, std::string)> done
+    const std::string& key, LocationMount& request, std::function<void(std::expected<Location, FileError>)> done
 ) {
+  request.cancel();
   const auto* drive = find(key);
+  if (drive != nullptr && drive->activation) {
+    done(*drive->activation);
+    return;
+  }
   if (drive != nullptr && drive->root) {
-    done(drive->root, {});
+    done(*drive->root);
     return;
   }
   const auto handle = m_state->handles.find(key);
-  if (drive == nullptr || handle == m_state->handles.end()) {
-    done(std::nullopt, "This drive is no longer available.");
+  if (drive == nullptr || handle == m_state->handles.end() || (!handle->second.systemMount && !handle->second.volume)) {
+    done(std::unexpected(FileError{FileErrorKind::Unavailable, "This drive is no longer available."}));
     return;
   }
-  struct Request {
-    std::weak_ptr<State> state;
-    std::function<void(std::optional<Location>, std::string)> done;
-  };
-  const GioPtr<GMountOperation> operation(g_mount_operation_new());
-  g_volume_mount(
-      handle->second.volume.get(), G_MOUNT_MOUNT_NONE, operation.get(), nullptr,
-      [](GObject* source, GAsyncResult* result, gpointer data) {
-        const std::unique_ptr<Request> request(static_cast<Request*>(data));
-        GError* error = nullptr;
-        const bool mounted = g_volume_mount_finish(G_VOLUME(source), result, &error) != FALSE;
-        auto message = errorText(error);
-        if (request->state.expired()) {
-          return;
-        }
-        std::optional<Location> root;
-        if (mounted) {
-          if (const GioPtr<GMount> mount(g_volume_get_mount(G_VOLUME(source))); mount) {
-            const GioPtr<GFile> file(g_mount_get_root(mount.get()));
-            root = locationFromFile(file.get());
-          }
-        }
-        request->done(root, std::move(message));
-      },
-      new Request{m_state, std::move(done)}
-  );
+  if (handle->second.systemMount) {
+    request.startFstabMount(Location::fromPath(handle->second.systemMount->path), std::move(done));
+  } else {
+    request.startVolume(handle->second.volume.get(), std::move(done));
+  }
 }
 
 void luciole::DriveMonitor::remove(const std::string& key, std::function<void(DriveRemoveResult)> done) {
@@ -367,4 +579,44 @@ void luciole::DriveMonitor::remove(const std::string& key, std::function<void(Dr
     );
     break;
   }
+}
+
+luciole::DriveKind luciole::classifyDrive(const DriveClassification& input) {
+  if (input.volumeClass == "network") {
+    return DriveKind::Network;
+  }
+  if (input.volumeClass == "loop" || input.deviceSource.starts_with("/dev/loop")) {
+    return DriveKind::Local;
+  }
+  if (!input.hasDevice
+      && ((!input.uriScheme.empty() && !localNonNativeScheme(input.uriScheme))
+          || networkFilesystemType(input.filesystemType))) {
+    return DriveKind::Network;
+  }
+  if (input.removable
+      || removableDeviceScheme(input.uriScheme)
+      || (!input.hasDevice && removableFilesystemType(input.filesystemType))) {
+    return DriveKind::Removable;
+  }
+  return DriveKind::Local;
+}
+
+std::string_view luciole::deviceGlyph(std::string_view iconName) {
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 4> kDevices{{
+      {"phone", "device-mobile"},
+      {"multimedia-player", "device-speaker"},
+      // GVfs AFC reports iPads as computer-apple-ipad.
+      {"computer-apple-ipad", "device-ipad"},
+      {"camera-photo", "camera"},
+  }};
+  while (!iconName.empty()) {
+    if (const auto* found =
+            std::ranges::find(kDevices, iconName, &std::pair<std::string_view, std::string_view>::first);
+        found != kDevices.end()) {
+      return found->second;
+    }
+    const auto dash = iconName.rfind('-');
+    iconName = dash == std::string_view::npos ? std::string_view{} : iconName.substr(0, dash);
+  }
+  return {};
 }

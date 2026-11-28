@@ -17,10 +17,12 @@ The package metadata in [nix/package.nix](nix/package.nix) uses:
 | Package / binary | `luciole` |
 | Display name | Luciole |
 | Application ID | `dev.noctalia.luciole` |
+| File chooser application ID | `dev.noctalia.luciole-chooser` |
 | Homepage | <https://github.com/noctalia-dev/luciole> |
 | Version | [VERSION](VERSION), read by Meson |
 | License | MIT ([LICENSE](LICENSE)); also ship the Tabler font notice |
 | Desktop entry | `dev.noctalia.luciole.desktop` |
+| File chooser desktop entry | `dev.noctalia.luciole-chooser.desktop` (hidden, reuses the application icon) |
 | Application icon | `dev.noctalia.luciole.svg` |
 
 ## Platforms and toolchain
@@ -50,7 +52,7 @@ DESTDIR="$PWD/pkgroot" meson install --no-rebuild -C build-package
 | --- | --- | --- |
 | `tests` | `auto` | Auto enables tests for unsanitized debug builds; use `enabled` for check builds. |
 | `native_optimizations` | `false` | Keep false for portable packages; true enables CPU-local code generation. |
-| `build_revision` | `unknown` | Optional explicit revision metadata supplied by the packager. |
+| `build_revision` | `unknown` | Revision shown by `--version` and the About page. `unknown` derives it from `git describe` when building from a Git checkout; set it explicitly for archive builds. |
 | `benchmarks` | `false` | Leave disabled for ordinary packages. |
 
 Standard Meson prefix, directory, LTO and sanitizer options apply. GNU LTO needs compiler-aware archive tools such as `gcc-ar` and `gcc-ranlib`. Use a fresh build directory when changing toolchains.
@@ -100,6 +102,8 @@ In addition to linked-library runtime packages, ship or recommend the following 
 | Image loaders | Glycin loaders for a Glycin-enabled GdkPixbuf, otherwise GdkPixbuf loader modules for the formats to support. |
 | Session D-Bus and GVfs | Required for the shipped Trash interface; see below. |
 | GVfs protocol backends | Install the backends for the network protocols the package supports. |
+| GVfs admin backend and Polkit | Optional administrator access; include `gvfsd-admin`, `admin.mount`, the provider's Polkit policies, `pkexec`, the Polkit system service and a desktop authentication agent. |
+| GVfs UDisks volume monitor and UDisks2 | Device discovery, mounting and supported encrypted-volume unlocking; expose the volume monitor's session activation and the UDisks2 system service. |
 | GVfs DNS-SD backend and Avahi | Optional DNS-SD discovery; requires the backend, its schemas/mount data and a working Avahi service. |
 | `glib-networking` | Supply GIO TLS support for secure WebDAV. |
 | `ffmpeg`, `ffprobe` | Media thumbnails and metadata. |
@@ -116,6 +120,10 @@ Declare GVfs as a runtime dependency, not just a network-access recommendation. 
 
 A usable session bus and daemon activation are required; a GNOME desktop session is not. Luciole uses GIO directly and does not require `gvfs-fuse`. Do not force `GIO_USE_VFS=local` in a packaged launcher: that test-only setting disables provider access.
 
+Administrator access uses GVfs's `admin:///` provider. Keep its normal distribution authorization policy and privileged-helper setup. Luciole installs no setuid binary, Polkit policy or authentication agent, and its window continues running under the user's account. The existing Nix GVfs package supplies the backend; enabling the system services and authentication agent remains a system configuration choice.
+
+Device mounting and LUKS unlocking additionally use `gvfs-udisks2-volume-monitor` and the UDisks2 system service over the system bus. Provide the monitor's GIO module/metadata and session D-Bus activation files. UDisks owns the encryption backend and filesystem helpers; include their normal device-mapper udev rules so unlocked mappings can be identified. Luciole does not invoke cryptsetup or require its development library. System authorization remains subject to UDisks/Polkit policy and an available desktop authentication agent when needed. An optional system secret service can retain provider credentials for the session. The NixOS module keeps service activation manual.
+
 SFTP needs `gvfsd-sftp`, its `sftp.mount` descriptor (which also advertises the `ssh` alias), and the SSH client used by that provider. An SSH client or the GIO client module alone does not supply SFTP browsing. Keep the backend executable, mount data and daemon activation available to the same desktop session as Luciole.
 
 DNS-SD discovery is optional and separate from SMB access. For example, Arch supplies [gvfs-dnssd](https://archlinux.org/packages/extra/x86_64/gvfs-dnssd/). Include the provider's GSettings schemas, mount data, executable and D-Bus activation files. Luciole's native WS-Discovery client uses the linked libraries above; neither `gvfs-wsdd` nor a `wsdd`, `wsdd2` or `wsdd-native` package is required. Do not require or enable a discovery daemon for Luciole. Direct SMB access still needs the GVfs SMB backend. Local firewall policy must permit outgoing UDP multicast and the corresponding replies for WS-Discovery; no privileged port or system service is required.
@@ -131,11 +139,11 @@ With relative `datadir=share`, Meson installs:
 <prefix>/share/luciole/assets/fonts/noctalia-tabler.ttf
 <prefix>/share/luciole/assets/fonts/tabler.json
 <prefix>/share/luciole/assets/fonts/tabler-icons-license.txt
-<prefix>/share/luciole/templates/colors.toml
 <prefix>/share/dbus-1/services/dev.noctalia.luciole.FileManager1.service
 <prefix>/share/dbus-1/services/org.freedesktop.impl.portal.desktop.luciole.service
 <prefix>/share/xdg-desktop-portal/portals/luciole.portal
 <prefix>/share/applications/dev.noctalia.luciole.desktop
+<prefix>/share/applications/dev.noctalia.luciole-chooser.desktop
 <prefix>/share/icons/hicolor/scalable/apps/dev.noctalia.luciole.svg
 <prefix>/share/bash-completion/completions/luciole
 <prefix>/share/zsh/site-functions/_luciole
@@ -143,7 +151,7 @@ With relative `datadir=share`, Meson installs:
 <prefix>/share/licenses/luciole/LICENSE
 ```
 
-Ship the fonts directory and its license together. The palette template is an integration resource, not per-user configuration. No AppStream/metainfo file, manual page or systemd unit is currently installed.
+Ship the fonts directory and its license together. No AppStream/metainfo file, manual page or systemd unit is currently installed.
 
 ### Asset lookup and staging
 
@@ -165,7 +173,7 @@ Installing Luciole does not select it as the `inode/directory` MIME default. The
 
 ### FileChooser portal backend
 
-Ship `luciole.portal` and its generated session service together. They register `org.freedesktop.impl.portal.FileChooser` on `org.freedesktop.impl.portal.desktop.luciole`; activation runs `<bindir>/luciole --file-chooser-service`.
+Ship `luciole.portal` and its generated session service together. They register `org.freedesktop.impl.portal.FileChooser` on `org.freedesktop.impl.portal.desktop.luciole`; activation runs `<bindir>/luciole --file-chooser-service`. Chooser windows use the Wayland app ID `dev.noctalia.luciole-chooser`; install its NoDisplay desktop entry so shells resolve the chooser's name and icon from the same Luciole artwork.
 
 The portal file has no `UseIn` key. Session integration must select it in `portals.conf`, for example:
 
@@ -173,6 +181,8 @@ The portal file has no `UseIn` key. Session integration must select it in `porta
 [preferred]
 org.freedesktop.impl.portal.FileChooser=luciole;gtk
 ```
+
+Keep the session's other portal preferences when adding this entry; configuration files are selected as a whole rather than merged. End-user setup for distribution packages and NixOS is in the [file picker guide](docs/user/file-picker.md).
 
 Selection requires xdg-desktop-portal. The frontend discovers portal files at startup, so restart it after installing/removing the backend. A listed absent backend permits fallback; an installed backend that fails does not.
 

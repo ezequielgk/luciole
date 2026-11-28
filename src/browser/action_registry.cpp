@@ -9,6 +9,7 @@
 
 namespace {
   using A = luciole::BrowserAction;
+  using K = luciole::KeybindCommand;
   using S = luciole::ActionScope;
   using C = luciole::ActionContext;
   using R = luciole::ActionRequest;
@@ -42,6 +43,15 @@ namespace {
   State openFolder(const C& c, const R&) {
     return require(c.model.snapshot().location.has_value(), "Open a folder first.");
   }
+  State resetFolderView(const C& c, const R& r) {
+    if (!c.folderViews) {
+      return unavailable("Per-folder views are off in Settings.");
+    }
+    if (!r.folder) {
+      return unavailable("Open a folder first.");
+    }
+    return require(c.folderViewCustomized, "This folder already uses the default view.");
+  }
   State visibleRows(const C& c, const R&) { return require(!c.model.rows().empty(), "There are no visible items."); }
   State clipboard(const C& c, const R&) {
     return require(c.clipboardAvailable, "The application clipboard is unavailable.");
@@ -72,7 +82,7 @@ namespace {
     return {};
   }
   State createItem(const C& c, const R& r) {
-    if (!native(r) || !c.query.empty() || !ready(c)) {
+    if ((!native(r) && !(r.folder && r.folder->isAdmin())) || !c.query.empty() || !ready(c)) {
       return unavailable("Open an available native folder first.");
     }
     if (c.model.snapshot().metadata.access.write == false) {
@@ -81,8 +91,8 @@ namespace {
     return writable(c);
   }
   State paste(const C& c, const R& r) {
-    if (!c.clipboardAvailable || !c.clipboardHasFiles) {
-      return unavailable("The clipboard has no available files.");
+    if (!c.clipboardAvailable || (!c.clipboardHasFiles && !c.clipboardHasImage)) {
+      return unavailable("The clipboard has no files or image to paste.");
     }
     if (!r.folder || !transferLocationSupported(*r.folder) || !c.query.empty() || !ready(c)) {
       return unavailable("Open an available local or supported remote folder first.");
@@ -108,7 +118,9 @@ namespace {
         return unavailable("Batch rename requires identified items from one native folder.");
       }
     }
-    if (!all(c, r, [](const DirectoryEntry& entry) { return entry.location().nativePath().has_value(); })) {
+    if (!all(c, r, [&](const DirectoryEntry& entry) {
+          return entry.location().nativePath().has_value() || (rename && single(r) && entry.location().isAdmin());
+        })) {
       return unavailable("This operation currently supports native files only.");
     }
     if (!rename && (!ready(c) || r.targets.size() > 4096)) {
@@ -163,16 +175,16 @@ namespace {
     }
     return {};
   }
-  // One readable native regular archive: what Browse Archive and Extract accept, regardless of running jobs.
-  bool browsableArchive(const C& c, const R& r) {
-    return single(r) && all(c, r, [](const DirectoryEntry& entry) {
-             return entry.type == FileType::Regular
-                 && !entry.symlink
-                 && entry.location().nativePath().has_value()
-                 && entry.access.read.value_or(true)
-                 && luciole::isSupportedArchive(entry.location(), entry.contentType.value_or(""));
-           });
+  bool extractableArchives(const C& c, const R& r) {
+    return !r.targets.empty() && all(c, r, [](const DirectoryEntry& entry) {
+      return entry.type == FileType::Regular
+          && !entry.symlink
+          && entry.location().nativePath().has_value()
+          && entry.access.read.value_or(true)
+          && luciole::isSupportedArchive(entry.location(), entry.contentType.value_or(""));
+    });
   }
+  bool browsableArchive(const C& c, const R& r) { return single(r) && extractableArchives(c, r); }
   State archive(const C& c, const R& r, bool compress) {
     if (c.operationsBusy) {
       return unavailable("Another file operation is still finishing.");
@@ -188,8 +200,8 @@ namespace {
           })) {
         return unavailable("Special files cannot be compressed.");
       }
-    } else if (!browsableArchive(c, r)) {
-      return unavailable("Select one ZIP or TAR archive.");
+    } else if (!extractableArchives(c, r)) {
+      return unavailable("Select readable native archives.");
     }
     return {};
   }
@@ -234,6 +246,12 @@ namespace {
     );
   }
   State containing(const C&, const R& r) { return require(single(r), "Select exactly one item."); }
+  State linkTarget(const C& c, const R& r) {
+    return require(
+        single(r) && c.model.entry(r.targets.front().id)->symlink && !r.targets.front().location.isTrash(),
+        "Select one link."
+    );
+  }
   State originalLocation(const C& c, const R& r) {
     if (!single(r)) {
       return unavailable("Select exactly one item.");
@@ -244,7 +262,9 @@ namespace {
   }
   State pin(const C& c, const R& r, bool unpin) {
     if (!all(c, r, [](const DirectoryEntry& entry) {
-          return entry.type == FileType::Directory && !entry.location().isTrash();
+          return entry.type == FileType::Directory
+              && !entry.location().isTrash()
+              && entry.location() != luciole::Location::network();
         })) {
       return unavailable("Only folders outside Trash can be pinned.");
     }
@@ -256,7 +276,7 @@ namespace {
     return require(any, unpin ? "These folders are not pinned." : "These folders are already pinned.");
   }
   State pinCurrent(const C& c, const R& r, bool unpin) {
-    if (!r.folder || r.folder->isTrash()) {
+    if (!r.folder || r.folder->isTrash() || *r.folder == luciole::Location::network()) {
       return unavailable("This location cannot be pinned.");
     }
     if (!c.pinsEditable) {
@@ -328,244 +348,339 @@ namespace {
   constexpr auto kActions = std::to_array<luciole::ActionDefinition>({
       {.action = A::Back,
        .label = "Back",
-       .shortcut = "Alt+Left",
+       .glyph = "arrow-left",
+       .keybind = K::Back,
        .rule = [](const C& c, const R&) { return require(c.canBack, "There is no previous folder."); }},
       {.action = A::Forward,
        .label = "Forward",
-       .shortcut = "Alt+Right",
+       .glyph = "arrow-right",
+       .keybind = K::Forward,
        .rule = [](const C& c, const R&) { return require(c.canForward, "There is no next folder."); }},
       {.action = A::Up,
-       .label = "Parent folder",
-       .shortcut = "Alt+Up",
+       .label = "Parent Folder",
+       .glyph = "arrow-up",
+       .keybind = K::Up,
        .rule = [](const C& c, const R&) { return require(c.canUp, "This location has no parent folder."); }},
-      {.action = A::Home, .label = "Home", .shortcut = "Alt+Home"},
-      {.action = A::Root, .label = "File System", .shortcut = ""},
-      {.action = A::Refresh, .label = "Refresh", .shortcut = "F5", .rule = openFolder},
+      {.action = A::Home, .label = "Home", .glyph = "home", .keybind = K::HomeFolder},
+      {.action = A::Root, .label = "File System", .glyph = "folders"},
+      {.action = A::Refresh, .label = "Refresh", .glyph = "refresh", .keybind = K::Refresh, .rule = openFolder},
       {.action = A::Stop,
-       .label = "Stop loading",
-       .shortcut = "",
+       .label = "Stop Loading",
+       .glyph = "player-stop",
        .rule =
            [](const C& c, const R&) {
              return require(c.model.snapshot().status == luciole::DirectoryStatus::Loading, "Nothing is loading.");
            }},
-      {.action = A::EditLocation, .label = "Edit location", .shortcut = "Ctrl+L"},
-      {.action = A::Search, .label = "Search files", .shortcut = "Ctrl+F", .rule = openFolder},
+      {.action = A::EditLocation, .label = "Edit Location", .glyph = "pencil", .keybind = K::EditLocation},
+      {.action = A::Search, .label = "Search Files", .glyph = "search", .keybind = K::Search, .rule = openFolder},
       {.action = A::Grid,
-       .label = "Grid view",
-       .shortcut = "Ctrl+1",
+       .label = "Grid View",
+       .glyph = "layout-grid",
+       .keybind = K::ViewGrid,
        .rule = [](const C& c, const R&) { return checked(c.viewMode == luciole::ViewMode::Grid); }},
       {.action = A::List,
-       .label = "List view",
-       .shortcut = "Ctrl+2",
+       .label = "List View",
+       .glyph = "layout-list",
+       .keybind = K::ViewList,
        .rule = [](const C& c, const R&) { return checked(c.viewMode == luciole::ViewMode::List); }},
       {.action = A::Miller,
-       .label = "Column view",
-       .shortcut = "Ctrl+3",
+       .label = "Column View",
+       .glyph = "columns-3",
+       .keybind = K::ViewMiller,
        .rule = [](const C& c, const R&) { return checked(c.viewMode == luciole::ViewMode::Miller); }},
       {.action = A::ShowHidden,
-       .label = "Show hidden files",
-       .shortcut = "Ctrl+H",
+       .label = "Show Hidden Files",
+       .glyph = "eye",
+       .keybind = K::ToggleHidden,
        .rule = [](const C& c, const R&) { return checked(c.model.filter().showHidden); }},
       {.action = A::ShowSidebar,
-       .label = "Show sidebar",
-       .shortcut = "F9",
+       .label = "Show Sidebar",
+       .glyph = "layout-sidebar",
+       .keybind = K::ToggleSidebar,
        .rule = [](const C& c, const R&) { return checked(c.showSidebar); }},
       {.action = A::ShowPreview,
-       .label = "Show preview",
-       .shortcut = "F8",
+       .label = "Show Preview",
+       .glyph = "eye-filled",
+       .keybind = K::TogglePreview,
        .rule = [](const C& c, const R&) { return checked(c.showPreview); }},
       {.action = A::QuickPreview,
        .label = "Preview",
-       .shortcut = "Space",
+       .glyph = "eye",
+       .keybind = K::QuickPreview,
        .scope = S::Targets,
        .rule = [](const C&, const R& r) { return require(single(r), "Select one item to preview."); }},
-      {.action = A::OpenWith, .label = "Open With…", .shortcut = "", .scope = S::Targets, .rule = openWith},
+      {.action = A::OpenWith, .label = "Open With…", .glyph = "external-link", .scope = S::Targets, .rule = openWith},
       {.action = A::SortName,
        .label = "Name",
-       .shortcut = "",
+       .glyph = luciole::sortFieldGlyph(luciole::SortField::Name),
        .rule = [](const C& c, const R&) { return checked(sortField(c, luciole::SortField::Name)); }},
       {.action = A::SortType,
        .label = "Type",
-       .shortcut = "",
+       .glyph = luciole::sortFieldGlyph(luciole::SortField::Type),
        .rule = [](const C& c, const R&) { return checked(sortField(c, luciole::SortField::Type)); }},
       {.action = A::SortSize,
        .label = "Size",
-       .shortcut = "",
+       .glyph = luciole::sortFieldGlyph(luciole::SortField::Size),
        .rule = [](const C& c, const R&) { return checked(sortField(c, luciole::SortField::Size)); }},
       {.action = A::SortModified,
        .label = "Modified",
-       .shortcut = "",
+       .glyph = luciole::sortFieldGlyph(luciole::SortField::Modified),
        .rule = [](const C& c, const R&) { return checked(sortField(c, luciole::SortField::Modified)); }},
       {.action = A::SortAccessed,
        .label = "Accessed",
-       .shortcut = "",
+       .glyph = luciole::sortFieldGlyph(luciole::SortField::Accessed),
        .rule = [](const C& c, const R&) { return checked(sortField(c, luciole::SortField::Accessed)); }},
       {.action = A::SortCreated,
        .label = "Created",
-       .shortcut = "",
+       .glyph = luciole::sortFieldGlyph(luciole::SortField::Created),
        .rule = [](const C& c, const R&) { return checked(sortField(c, luciole::SortField::Created)); }},
       {.action = A::SortOwner,
        .label = "Owner",
-       .shortcut = "",
+       .glyph = luciole::sortFieldGlyph(luciole::SortField::Owner),
        .rule = [](const C& c, const R&) { return checked(sortField(c, luciole::SortField::Owner)); }},
       {.action = A::SortGroup,
        .label = "Group",
-       .shortcut = "",
+       .glyph = luciole::sortFieldGlyph(luciole::SortField::Group),
        .rule = [](const C& c, const R&) { return checked(sortField(c, luciole::SortField::Group)); }},
       {.action = A::SortPermissions,
        .label = "Permissions",
-       .shortcut = "",
+       .glyph = luciole::sortFieldGlyph(luciole::SortField::Permissions),
        .rule = [](const C& c, const R&) { return checked(sortField(c, luciole::SortField::Permissions)); }},
       {.action = A::SortLocation,
        .label = "Location",
-       .shortcut = "",
+       .glyph = luciole::sortFieldGlyph(luciole::SortField::Location),
        .rule = [](const C& c, const R&) { return checked(sortField(c, luciole::SortField::Location)); }},
       {.action = A::Ascending,
        .label = "Ascending",
-       .shortcut = "",
+       .glyph = "sort-ascending",
        .rule = [](const C& c, const R&) { return checked(!c.model.sort().descending); }},
       {.action = A::Descending,
        .label = "Descending",
-       .shortcut = "",
+       .glyph = "sort-descending",
        .rule = [](const C& c, const R&) { return checked(c.model.sort().descending); }},
       {.action = A::FoldersFirst,
-       .label = "Folders first",
-       .shortcut = "",
+       .label = "Folders First",
+       .glyph = "folders",
        .rule = [](const C& c, const R&) { return checked(c.model.sort().directoriesFirst); }},
       {.action = A::HiddenLast,
-       .label = "Hidden last",
-       .shortcut = "",
+       .label = "Hidden Last",
+       .glyph = "eye-off",
        .rule = [](const C& c, const R&) { return checked(c.model.sort().hiddenLast); }},
-      {.action = A::Open, .label = "Open", .shortcut = "Enter", .scope = S::Targets, .rule = open},
+      {.action = A::ResetFolderView,
+       .label = "Use Default View for This Folder",
+       .glyph = "refresh",
+       .scope = S::Location,
+       .rule = resetFolderView},
+      {.action = A::Open,
+       .label = "Open",
+       .glyph = "folder-open",
+       .keybind = K::Open,
+       .scope = S::Targets,
+       .rule = open},
       {.action = A::ContainingFolder,
-       .label = "Show in containing folder",
-       .shortcut = "",
+       .label = "Show in Containing Folder",
+       .glyph = "focus-2",
        .scope = S::Targets,
        .rule = containing},
       {.action = A::OriginalLocation,
-       .label = "Show original location",
-       .shortcut = "",
+       .label = "Show Original Location",
+       .glyph = "arrow-back",
        .scope = S::Targets,
        .rule = originalLocation},
+      {.action = A::ShowLinkTarget,
+       .label = "Show Link Target",
+       .glyph = "link",
+       .scope = S::Targets,
+       .rule = linkTarget},
       {.action = A::Pin,
-       .label = "Pin to sidebar",
-       .shortcut = "",
+       .label = "Pin to Sidebar",
+       .glyph = "pin",
        .scope = S::Targets,
        .rule = [](const C& c, const R& r) { return pin(c, r, false); }},
       {.action = A::Unpin,
        .label = "Unpin",
-       .shortcut = "",
+       .glyph = "pinned-off",
        .scope = S::Targets,
        .rule = [](const C& c, const R& r) { return pin(c, r, true); }},
       {.action = A::CutFiles,
        .label = "Cut",
-       .shortcut = "Ctrl+X",
+       .glyph = "scissors",
+       .keybind = K::Cut,
        .scope = S::Targets,
        .rule = [](const C& c, const R& r) { return fileClipboard(c, r, true); }},
       {.action = A::CopyFiles,
        .label = "Copy",
-       .shortcut = "Ctrl+C",
+       .glyph = "copy",
+       .keybind = K::Copy,
        .scope = S::Targets,
        .rule = [](const C& c, const R& r) { return fileClipboard(c, r, false); }},
-      {.action = A::PasteFiles, .label = "Paste", .shortcut = "Ctrl+V", .scope = S::Location, .rule = paste},
+      {.action = A::PasteFiles,
+       .label = "Paste",
+       .glyph = "clipboard",
+       .keybind = K::Paste,
+       .scope = S::Location,
+       .rule = paste},
       {.action = A::Rename,
        .label = "Rename…",
-       .shortcut = "F2",
+       .glyph = "pencil",
+       .keybind = K::Rename,
        .scope = S::Targets,
        .rule = [](const C& c, const R& r) { return renameOrTrash(c, r, true); }},
-      {.action = A::CreateLink, .label = "Create Link…", .shortcut = "", .scope = S::Targets, .rule = createLink},
+      {.action = A::CreateLink, .label = "Create Link…", .glyph = "link-plus", .scope = S::Targets, .rule = createLink},
       {.action = A::Trash,
        .label = "Move to Trash",
-       .shortcut = "Delete",
+       .glyph = "trash",
+       .keybind = K::Trash,
        .scope = S::Targets,
        .rule = [](const C& c, const R& r) { return renameOrTrash(c, r, false); }},
       {.action = A::Restore,
        .label = "Restore",
-       .shortcut = "",
+       .glyph = "restore",
        .scope = S::Targets,
        .rule = [](const C& c, const R& r) { return trashItems(c, r, true); }},
       {.action = A::DeletePermanently,
        .label = "Delete Permanently…",
-       .shortcut = "Shift+Delete",
+       .glyph = "trash-x",
+       .keybind = K::DeletePermanently,
        .scope = S::Targets,
        .destructive = true,
-       .rule = [](const C& c, const R& r) {
-         if (r.folder && r.folder->isTrash()) {
-           return trashItems(c, r, false);
-         }
-         if (const auto state = writable(c); !state.enabled) {
-           return state;
-         }
-         return require(ready(c) && r.targets.size() <= 4096 && all(c, r, [](const DirectoryEntry& entry) {
-           const auto location = entry.location();
-           return location.isNative() && location.parent().has_value() && entry.access.remove != false;
-         }), "Select deletable native items outside Trash.");
-       }},
-      {.action = A::Properties, .label = "Properties", .shortcut = "Alt+Return", .scope = S::Targets},
+       .rule =
+           [](const C& c, const R& r) {
+             if (r.folder && r.folder->isTrash()) {
+               return trashItems(c, r, false);
+             }
+             if (const auto state = writable(c); !state.enabled) {
+               return state;
+             }
+             return require(
+                 ready(c)
+                     && r.targets.size() <= 4096
+                     && all(
+                         c, r,
+                         [](const DirectoryEntry& entry) {
+                           const auto location = entry.location();
+                           return (location.isNative() || location.isAdmin())
+                               && location.parent().has_value()
+                               && entry.access.remove != false;
+                         }
+                     ),
+                 "Select deletable native items outside Trash."
+             );
+           }},
+      {.action = A::Properties,
+       .label = "Properties",
+       .glyph = "info-circle",
+       .keybind = K::Properties,
+       .scope = S::Targets},
       {.action = A::Compress,
        .label = "Compress…",
-       .shortcut = "",
+       .glyph = "archive",
        .scope = S::Targets,
        .rule = [](const C& c, const R& r) { return archive(c, r, true); }},
-      {.action = A::ExtractHere, .label = "Extract Here", .shortcut = "", .scope = S::Targets, .rule = extract},
-      {.action = A::ExtractTo, .label = "Extract To…", .shortcut = "", .scope = S::Targets, .rule = extract},
-      {.action = A::BrowseArchive, .label = "Browse Archive", .shortcut = "", .scope = S::Targets, .rule = extract},
+      {.action = A::ExtractHere, .label = "Extract Here", .glyph = "file-export", .scope = S::Targets, .rule = extract},
+      {.action = A::ExtractTo, .label = "Extract To…", .glyph = "file-export", .scope = S::Targets, .rule = extract},
+      {.action = A::BrowseArchive,
+       .label = "Browse Archive",
+       .glyph = "folder-open",
+       .scope = S::Targets,
+       .rule = [](const C& c,
+                  const R& r) { return single(r) ? extract(c, r) : unavailable("Select one archive to browse."); }},
       {.action = A::CreateFolder,
        .label = "New Folder…",
-       .shortcut = "Ctrl+Shift+N",
+       .glyph = "folder-plus",
+       .keybind = K::CreateFolder,
        .scope = S::Location,
        .rule = createItem},
       {.action = A::CreateFile,
        .label = "Empty File…",
-       .shortcut = "Ctrl+Alt+N",
+       .glyph = "file-plus",
+       .keybind = K::CreateFile,
        .scope = S::Location,
        .rule = createItem},
-      {.action = A::NewDocument, .label = "New Document", .shortcut = "", .scope = S::Location, .rule = createItem},
+      {.action = A::NewDocument,
+       .label = "New Document",
+       .glyph = "template",
+       .scope = S::Location,
+       .rule = createItem},
       {.action = A::PinCurrent,
-       .label = "Pin this folder to sidebar",
-       .shortcut = "",
+       .label = "Pin This Folder to Sidebar",
+       .glyph = "pin",
        .scope = S::Location,
        .rule = [](const C& c, const R& r) { return pinCurrent(c, r, false); }},
       {.action = A::UnpinCurrent,
-       .label = "Unpin this folder",
-       .shortcut = "",
+       .label = "Unpin This Folder",
+       .glyph = "pinned-off",
        .scope = S::Location,
        .rule = [](const C& c, const R& r) { return pinCurrent(c, r, true); }},
       {.action = A::ReloadPins,
-       .label = "Reload pins",
-       .shortcut = "",
+       .label = "Reload Pins",
+       .glyph = "refresh",
        .rule = [](const C& c, const R&) { return require(!c.pinsBusy, "Pins are being saved."); }},
-      {.action = A::EmptyTrash, .label = "Empty Trash…", .shortcut = "", .destructive = true, .rule = emptyTrash},
-      {.action = A::SelectAll, .label = "Select all", .shortcut = "Ctrl+A", .scope = S::Selection, .rule = visibleRows},
+      {.action = A::EmptyTrash, .label = "Empty Trash…", .glyph = "trash-x", .destructive = true, .rule = emptyTrash},
+      {.action = A::SelectAll,
+       .label = "Select All",
+       .glyph = "select-all",
+       .keybind = K::SelectAll,
+       .scope = S::Selection,
+       .rule = visibleRows},
       {.action = A::InvertSelection,
-       .label = "Invert selection",
-       .shortcut = "Ctrl+Shift+I",
+       .label = "Invert Selection",
+       .glyph = "arrows-cross",
+       .keybind = K::InvertSelection,
        .scope = S::Selection,
        .rule = visibleRows},
       {.action = A::SelectPattern,
-       .label = "Select by pattern…",
-       .shortcut = "Ctrl+S",
+       .label = "Select by Pattern…",
+       .glyph = "filter",
+       .keybind = K::SelectPattern,
        .scope = S::Selection,
        .rule = visibleRows},
-      {.action = A::ClearSelection, .label = "Clear selection", .shortcut = "Escape", .scope = S::Selection},
-      {.action = A::Settings, .label = "Settings…", .shortcut = "Ctrl+,"},
-      {.action = A::About, .label = "About Luciole", .shortcut = ""},
-      {.action = A::MenuBack, .label = "Back", .shortcut = ""},
-      {.action = A::SortMenu, .label = "Sort…", .shortcut = ""},
-      {.action = A::SelectionMenu, .label = "Selection…", .shortcut = ""},
+      {.action = A::ClearSelection,
+       .label = "Clear Selection",
+       .glyph = "clear-all",
+       .keybind = K::ClearSelection,
+       .scope = S::Selection},
+      {.action = A::Settings, .label = "Settings…", .glyph = "settings", .keybind = K::Settings},
+      {.action = A::About, .label = "About Luciole", .glyph = "info-circle"},
+      {.action = A::MenuBack, .label = "Back", .glyph = "arrow-left"},
+      {.action = A::SortMenu, .label = "Sort…", .glyph = "arrows-sort"},
+      {.action = A::SelectionMenu, .label = "Selection…", .glyph = "select-all"},
       {.action = A::CopyPath,
-       .label = "Copy folder path",
-       .shortcut = "",
+       .label = "Copy Folder Path",
+       .glyph = "file-text",
        .scope = S::Location,
        .rule = folderClipboard},
-      {.action = A::CopyUri, .label = "Copy folder URI", .shortcut = "", .scope = S::Location, .rule = folderClipboard},
-      {.action = A::Terminal, .label = "Open Terminal Here", .shortcut = "F4", .scope = S::Location, .rule = terminal},
-      {.action = A::CopyTargetPath, .label = "Copy path", .shortcut = "", .scope = S::Targets, .rule = clipboard},
-      {.action = A::CopyTargetUri, .label = "Copy URI", .shortcut = "", .scope = S::Targets, .rule = clipboard},
-      {.action = A::RunProgram, .label = "Run as a Program", .shortcut = "", .scope = S::Targets, .rule = runProgram},
+      {.action = A::CopyUri,
+       .label = "Copy Folder URI",
+       .glyph = "link",
+       .scope = S::Location,
+       .rule = folderClipboard},
+      {.action = A::Terminal,
+       .label = "Open Terminal Here",
+       .glyph = "terminal-2",
+       .keybind = K::Terminal,
+       .scope = S::Location,
+       .rule = terminal},
+      {.action = A::CopyTargetPath,
+       .label = "Copy Path",
+       .glyph = "file-text",
+       .keybind = K::CopyTargetPath,
+       .scope = S::Targets,
+       .rule = clipboard},
+      {.action = A::CopyTargetUri,
+       .label = "Copy URI",
+       .glyph = "link",
+       .keybind = K::CopyTargetUri,
+       .scope = S::Targets,
+       .rule = clipboard},
+      {.action = A::RunProgram,
+       .label = "Run as a Program",
+       .glyph = "player-play",
+       .scope = S::Targets,
+       .rule = runProgram},
       {.action = A::RunInTerminal,
        .label = "Run in Terminal",
-       .shortcut = "",
+       .glyph = "terminal-2",
        .scope = S::Targets,
        .rule =
            [](const C& c, const R& r) {
@@ -578,26 +693,73 @@ namespace {
                  "Run in Terminal requires xdg-terminal-exec and a program or script."
              );
            }},
-      {.action = A::Scripts, .label = "Scripts", .shortcut = "", .scope = S::Selection, .rule = scripts},
+      {.action = A::Scripts, .label = "Scripts", .glyph = "script", .scope = S::Selection, .rule = scripts},
       {.action = A::Undo,
        .label = "Undo",
-       .shortcut = "Ctrl+Z",
+       .glyph = "rotate",
+       .keybind = K::Undo,
        .rule = [](
                    const C& c, const R&
                ) { return require(c.canUndo && !c.operationsBusy, "No file operation can be undone right now."); }},
       {.action = A::Redo,
        .label = "Redo",
-       .shortcut = "Ctrl+Shift+Z",
+       .glyph = "rotate-clockwise",
+       .keybind = K::Redo,
        .rule = [](
                    const C& c, const R&
                ) { return require(c.canRedo && !c.operationsBusy, "No file operation can be redone right now."); }},
-      {.action = A::Operations, .label = "File operations", .shortcut = ""},
+      {.action = A::Operations, .label = "File Operations", .glyph = "list-check"},
       {.action = A::TargetTerminal,
        .label = "Open in Terminal",
-       .shortcut = "",
+       .glyph = "terminal-2",
        .scope = S::Targets,
        .rule = targetTerminal},
-      {.action = A::KeyboardShortcuts, .label = "Keyboard shortcuts", .shortcut = "F1"},
+      {.action = A::OpenAdmin,
+       .label = "Open as Administrator",
+       .glyph = "shield-lock",
+       .keybind = K::AdministratorAccess,
+       .scope = S::Targets,
+       .rule =
+           [](const C& c, const R& r) {
+             return require(
+                 single(r)
+                     && !c.operationsBusy
+                     && all(
+                         c, r,
+                         [](const DirectoryEntry& entry) {
+                           return entry.type == FileType::Directory
+                               && !entry.symlink
+                               && entry.location().administratorLocation().has_value();
+                         }
+                     ),
+                 "Select one local folder and wait for file operations to finish."
+             );
+           }},
+      {.action = A::OpenCurrentAdmin,
+       .label = "Open as Administrator",
+       .glyph = "shield-lock",
+       .keybind = K::AdministratorAccess,
+       .scope = S::Location,
+       .rule =
+           [](const C& c, const R& r) {
+             return require(
+                 r.folder && r.folder->administratorLocation() && !c.operationsBusy,
+                 "Open a local folder and wait for file operations to finish."
+             );
+           }},
+      {.action = A::LeaveAdmin,
+       .label = "Return to Normal Access",
+       .glyph = "shield-off",
+       .keybind = K::AdministratorAccess,
+       .scope = S::Location,
+       .rule =
+           [](const C&, const R& r) {
+             return require(r.folder && r.folder->isAdmin(), "This folder is already open with normal access.");
+           }},
+      {.action = A::KeyboardShortcuts,
+       .label = "Keyboard Shortcuts",
+       .glyph = "keyboard",
+       .keybind = K::KeyboardShortcuts},
   });
   static_assert(luciole::actionTableInOrder(kActions));
 } // namespace
@@ -683,9 +845,11 @@ bool luciole::chooserAction(BrowserAction action) {
   case A::CreateFolder:
     return true;
   case A::Miller:
+  case A::ResetFolderView:
   case A::OpenWith:
   case A::ContainingFolder:
   case A::OriginalLocation:
+  case A::ShowLinkTarget:
   case A::Pin:
   case A::Unpin:
   case A::CutFiles:
@@ -720,6 +884,9 @@ bool luciole::chooserAction(BrowserAction action) {
   case A::Redo:
   case A::Operations:
   case A::TargetTerminal:
+  case A::OpenAdmin:
+  case A::OpenCurrentAdmin:
+  case A::LeaveAdmin:
     return false;
   }
   return false;

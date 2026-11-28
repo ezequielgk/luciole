@@ -6,6 +6,8 @@
 #include "app/page/page_context.h"
 #include "browser/browser_controller.h"
 #include "browser/location_presentation.h"
+#include "config/keybinds.h"
+#include "config/settings.h"
 #include "core/input/key_symbols.h"
 #include "platform/desktop_integration.h"
 #include "render/scene/input_dispatcher.h"
@@ -40,7 +42,7 @@ std::unique_ptr<Flex> LocationBarController::buildLocationArea() {
   breadcrumbScroll->content()->addChild(
       ui::row({.out = &m_breadcrumbs, .align = FlexAlign::Center, .gap = 0.0F, .height = Style::controlHeight})
   );
-  auto locationArea = ui::column(
+  auto locationArea = ui::row(
       {.out = &m_locationArea,
        .align = FlexAlign::Stretch,
        .fill = colorSpecFromRole(ColorRole::SurfaceContainerHigh),
@@ -48,6 +50,17 @@ std::unique_ptr<Flex> LocationBarController::buildLocationArea() {
        .minWidth = 80.0F,
        .height = Style::controlHeight,
        .flexGrow = 1.0F},
+      ui::button(
+          {.out = &m_adminButton,
+           .text = "Administrator",
+           .glyph = "shield-lock",
+           .controlHeight = Style::controlHeightSm,
+           .variant = ButtonVariant::Secondary,
+           .tooltip = "Administrator access · Return to normal access",
+           .visible = false,
+           .participatesInLayout = false,
+           .onClick = [this] { m_page.dispatchAction(luciole::BrowserAction::LeaveAdmin); }}
+      ),
       std::move(breadcrumbScroll),
       ui::input(
           {.out = &m_location,
@@ -88,11 +101,16 @@ std::unique_ptr<Flex> LocationBarController::buildSearchArea() {
        .minWidth = 220.0F,
        .maxWidth = 220.0F,
        .height = Style::controlHeight,
-       .configure = [](Flex& area) { area.setPadding(0.0F, 0.0F, 0.0F, Style::spaceSm); }},
-      ui::glyph(
-          {.glyph = "search",
+       .configure = [](Flex& area) { area.setPadding(0.0F, 0.0F, 0.0F, Style::spaceXs); }},
+      ui::button(
+          {.out = &m_scopeButton,
+           .glyph = "search",
            .glyphSize = Style::baseGlyphSize,
-           .color = colorSpecFromRole(ColorRole::OnSurfaceVariant)}
+           .controlHeight = Style::controlHeightSm,
+           .variant = ButtonVariant::Ghost,
+           .paddingH = Style::spaceXs,
+           .onClick = [this] { toggleSearchScope(); },
+           .configure = [](Button& button) { button.inputArea()->setFocusable(false); }}
       ),
       ui::input(
           {.out = &m_filterInput,
@@ -208,25 +226,28 @@ bool LocationBarController::press(const PointerEvent& event, float x, float y) {
     return true;
   }
   const auto& location = m_page.browser().model().snapshot().location;
-  const bool blank = event.button == BTN_LEFT
+  const bool singleClickEdit = m_page.settings().singleClickLocationEdit;
+  const bool canEditHere =
+      event.button == BTN_LEFT
       && m_connection.keyboardModifiers() == 0
       && !m_editingLocation
       && location
       && m_locationArea
       && m_locationArea->containsScenePoint(x, y)
       && !(m_breadcrumbOverflow && m_breadcrumbOverflow->visible() && m_breadcrumbOverflow->containsScenePoint(x, y))
-      && std::ranges::none_of(m_dropBreadcrumbs, [x, y](const auto& crumb) {
-                       return crumb.second->containsScenePoint(x, y);
-                     });
-  if (blank) {
+      && std::ranges::none_of(m_dropBreadcrumbs, [x, y, singleClickEdit, &location](const auto& crumb) {
+           return (!singleClickEdit || crumb.first != *location) && crumb.second->containsScenePoint(x, y);
+         });
+  if (canEditHere) {
     const auto now = std::chrono::steady_clock::now();
-    const bool twice = m_blankLocationClick
+    const bool twice = !singleClickEdit
+        && m_blankLocationClick
         && m_blankLocationClick->location == location
         && m_blankLocationClick->context == m_page.browser().contextSerial()
         && now - m_blankLocationClick->time < std::chrono::milliseconds(400)
         && std::abs(x - m_blankLocationClick->x) <= 6.0F
         && std::abs(y - m_blankLocationClick->y) <= 6.0F;
-    if (twice) {
+    if (singleClickEdit || twice) {
       m_blankLocationClick.reset();
       m_breadcrumbEditTarget = location;
       m_page.surface().requestUpdate();
@@ -245,8 +266,7 @@ void LocationBarController::keyPressed() {
 }
 
 bool LocationBarController::menuKey(const KeyboardEvent& event) {
-  if ((event.sym == XKB_KEY_Menu && event.modifiers == 0)
-      || (event.sym == XKB_KEY_F10 && event.modifiers == KeyMod::Shift)) {
+  if (luciole::keybindMatches(luciole::KeybindCommand::ContextMenu, event.sym, event.modifiers)) {
     if (m_breadcrumbOverflow
         && m_breadcrumbOverflow->visible()
         && m_page.dispatcher().focusedArea() == m_breadcrumbOverflow->inputArea()) {
@@ -268,11 +288,13 @@ bool LocationBarController::completionKey(const KeyboardEvent& event) {
 }
 
 bool LocationBarController::escapeKey(const KeyboardEvent& event) {
-  if (m_editingLocation && event.modifiers == 0 && KeySymbol::isEscape(event.sym)) {
+  if (m_editingLocation && luciole::keybindMatches(luciole::KeybindCommand::Cancel, event.sym, event.modifiers)) {
     endLocationEdit(true);
     return true;
   }
-  if (m_filterOpen && event.modifiers == 0 && KeySymbol::isEscape(event.sym) && !m_editingLocation) {
+  if (m_filterOpen
+      && luciole::keybindMatches(luciole::KeybindCommand::Cancel, event.sym, event.modifiers)
+      && !m_editingLocation) {
     closeFilter();
     return true;
   }
@@ -327,8 +349,16 @@ bool LocationBarController::syncLocation(const std::optional<luciole::Location>&
 }
 
 void LocationBarController::sync() {
+  const auto& location = m_page.browser().model().snapshot().location;
+  const bool admin = location && location->isAdmin();
+  syncAdministrator();
   m_location->setInvalid(m_locationInvalid);
   const bool recursive = m_page.browser().searchRecursive();
+  m_scopeButton->setGlyph(recursive ? "search" : "filter");
+  m_scopeButton->setTooltip(
+      recursive ? "Searching subfolders: click to filter the current folder only"
+                : "Filtering the current folder: click to search subfolders"
+  );
   m_filterInput->setPlaceholder(recursive ? "Search files…" : "Filter files…");
   m_filterInput->inputArea()->setTooltip(
       recursive ? "Search names in this folder and all subfolders" : "Filter names in the current folder only"
@@ -344,6 +374,8 @@ void LocationBarController::sync() {
   }
   if (m_locationInvalid) {
     m_locationArea->setBorder(colorSpecFromRole(ColorRole::Error), Style::borderWidth);
+  } else if (admin) {
+    m_locationArea->setBorder(colorSpecFromRole(ColorRole::Secondary), Style::borderWidth);
   } else {
     m_locationArea->clearBorder();
   }
@@ -358,7 +390,17 @@ bool LocationBarController::onFrame() {
   return false;
 }
 
+void LocationBarController::syncAdministrator() {
+  const auto& location = m_page.browser().model().snapshot().location;
+  const bool compact = m_page.surface().width() < 760;
+  const bool shown = location && location->isAdmin() && !(compact && m_editingLocation);
+  m_adminButton->setText(compact ? "" : "Administrator");
+  m_adminButton->setVisible(shown);
+  m_adminButton->setParticipatesInLayout(shown);
+}
+
 void LocationBarController::prepareLayout() {
+  syncAdministrator();
   const float searchWidth = std::clamp(static_cast<float>(m_page.surface().width()) * 0.22F, 148.0F, 220.0F);
   m_searchArea->setMinWidth(searchWidth);
   m_searchArea->setMaxWidth(searchWidth);
@@ -436,13 +478,16 @@ bool LocationBarController::completionKey(std::uint32_t key, std::uint32_t modif
     clearCompletions();
     return false;
   }
-  if (modifiers != 0 && (!KeySymbol::isTab(key) || modifiers != KeyMod::Shift)) {
+  const bool cancel = luciole::keybindMatches(luciole::KeybindCommand::Cancel, key, modifiers);
+  const bool up = luciole::keybindMatches(luciole::KeybindCommand::MoveUp, key, modifiers);
+  const bool down = luciole::keybindMatches(luciole::KeybindCommand::MoveDown, key, modifiers);
+  if (modifiers != 0 && !cancel && !up && !down && (!KeySymbol::isTab(key) || modifiers != KeyMod::Shift)) {
     return false;
   }
   if (m_completionItems.items.empty()) {
     return false;
   }
-  if (KeySymbol::isEscape(key)) {
+  if (cancel) {
     clearCompletions();
     return true;
   }
@@ -454,12 +499,11 @@ bool LocationBarController::completionKey(std::uint32_t key, std::uint32_t modif
     acceptCompletion(*m_completionIndex, true);
     return true;
   }
-  if (KeySymbol::isDown(key) || KeySymbol::isUp(key)) {
+  if (up || down) {
     const auto count = m_completionItems.items.size();
-    m_completionIndex = m_completionIndex
-        ? (*m_completionIndex + count + (KeySymbol::isDown(key) ? 1 : count - 1)) % count
-        : KeySymbol::isDown(key) ? 0
-                                 : count - 1;
+    m_completionIndex = m_completionIndex ? (*m_completionIndex + count + (down ? 1 : count - 1)) % count
+        : down                            ? 0
+                                          : count - 1;
     m_completionDirty = true;
     m_page.surface().requestLayout();
     return true;
@@ -572,7 +616,7 @@ void LocationBarController::openBreadcrumbOverflow() {
   for (std::size_t index = 0; index < m_firstBreadcrumb; ++index) {
     const auto& part = m_breadcrumbParts[index];
     targets.push_back(part.location);
-    entries.push_back({.id = static_cast<int>(index), .label = part.button->label()->text()});
+    entries.push_back({.id = static_cast<int>(index), .label = part.button->label()->text(), .glyph = "folder"});
   }
   m_menus.showContextMenu(
       std::move(entries),
@@ -748,6 +792,11 @@ void LocationBarController::changeNameFilter(const std::string& text) {
   }
   m_page.resetFileView();
   m_page.browser().editSearchQuery(text);
+}
+void LocationBarController::toggleSearchScope() {
+  m_page.resetFileView();
+  m_page.setSearchRecursive(!m_page.browser().searchRecursive());
+  m_page.requestSync();
 }
 
 void LocationBarController::closeFilter() {

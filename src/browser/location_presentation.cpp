@@ -26,6 +26,8 @@ std::vector<luciole::Breadcrumb> luciole::locationBreadcrumbs(const Location& lo
       label = "Network";
     } else if (location.isTrash()) {
       label = "Trash";
+    } else if (current->isAdmin()) {
+      label = "File System";
     } else if (current->isNative()) {
       label = "File System";
     } else {
@@ -43,6 +45,15 @@ std::vector<luciole::Breadcrumb> luciole::locationBreadcrumbs(const Location& lo
   }
   std::ranges::reverse(result);
   return result;
+}
+
+std::string luciole::locationTitle(const Location& location) {
+  if (location.parent()) {
+    if (auto name = location.displayName()) {
+      return *name;
+    }
+  }
+  return locationBreadcrumbs(location).back().label;
 }
 
 std::string luciole::locationEditText(const Location& location) {

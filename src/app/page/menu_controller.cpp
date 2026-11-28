@@ -16,16 +16,16 @@
 #include "browser/path_completion.h"
 #include "browser/places.h"
 #include "clipboard/text_clipboard.h"
+#include "config/keybinds.h"
 #include "config/settings.h"
 #include "config/view_preference_writer.h"
 #include "core/deferred_call.h"
-#include "core/input/key_modifiers.h"
-#include "core/input/key_symbols.h"
 #include "fs/archive_type.h"
 #include "fs/entry_access.h"
 #include "platform/desktop_integration.h"
 #include "platform/terminal_launcher.h"
 #include "render/scene/input_dispatcher.h"
+#include "ui/browser/action_shortcuts.h"
 #include "ui/builders.h"
 #include "ui/controls/scroll_view.h"
 #include "ui/palette.h"
@@ -56,6 +56,8 @@ namespace {
   };
 
   constexpr float kShortSubmenuWidth = 200.0F;
+  // Fits a glyph, "Other Pane" and "Ctrl+Alt+Enter" without clipping the shortcut.
+  constexpr float kOpenInSubmenuWidth = 240.0F;
 
   // Appends a separator unless `entries` is empty or already ends with one.
   void addSeparator(std::vector<ContextMenuControlEntry>& entries) {
@@ -81,6 +83,7 @@ ContextMenuControlEntry
 MenuController::actionEntry(Action action, const luciole::ActionRequest& request, bool radio) const {
   const auto& definition = luciole::ActionRegistry::definition(action);
   const auto state = m_page.actionState(action, request);
+  auto shortcut = luciole::actionShortcutLabel(action);
   return {
       .id = luciole::ActionRegistry::menuId(action),
       .label = std::string(
@@ -92,7 +95,8 @@ MenuController::actionEntry(Action action, const luciole::ActionRequest& request
       .checkmark = !radio && state.checked != -1,
       .radio = radio,
       .toggleState = state.checked,
-      .shortcut = definition.shortcut.empty() ? std::nullopt : std::optional(std::string(definition.shortcut)),
+      .glyph = std::string(definition.glyph),
+      .shortcut = shortcut.empty() ? std::nullopt : std::optional(std::move(shortcut)),
       .destructive = definition.destructive
   };
 }
@@ -105,9 +109,18 @@ std::vector<ContextMenuControlEntry> MenuController::folderMenuEntries(const luc
     addSeparator(entries);
   }
   if (m_page.hasOtherPane()) {
-    entries.push_back({.id = ClosePane, .label = "Close Pane", .shortcut = "Ctrl+Alt+W"});
+    auto shortcut = luciole::keybindShortcutLabel(luciole::KeybindCommand::ClosePane);
+    entries.push_back(
+        {.id = ClosePane,
+         .label = "Close Pane",
+         .glyph = "layout-sidebar-right",
+         .shortcut = shortcut.empty() ? std::nullopt : std::optional(std::move(shortcut))}
+    );
   }
   add(Action::Terminal);
+  if (request.folder && (request.folder->isAdmin() || request.folder->administratorLocation())) {
+    add(request.folder->isAdmin() ? Action::LeaveAdmin : Action::OpenCurrentAdmin);
+  }
   addSeparator(entries);
   add(Action::CreateFolder);
   add(Action::NewDocument);
@@ -121,13 +134,15 @@ std::vector<ContextMenuControlEntry> MenuController::folderMenuEntries(const luc
   add(Action::SelectPattern);
   addSeparator(entries);
   add(Action::SortMenu);
+  entries.back().label = "Sort";
+  entries.back().hasSubmenu = true;
   add(Action::Refresh);
-  if (request.folder && !request.folder->isTrash()) {
+  if (request.folder && !request.folder->isTrash() && *request.folder != luciole::Location::network()) {
     add(m_pins.contains(*request.folder) ? Action::UnpinCurrent : Action::PinCurrent);
   }
   add(Action::ReloadPins);
   addSeparator(entries);
-  entries.push_back({.id = CopyLocation, .label = "Copy Location", .hasSubmenu = true});
+  entries.push_back({.id = CopyLocation, .label = "Copy Location", .hasSubmenu = true, .glyph = "file-text"});
   add(Action::Scripts);
   entries.back().hasSubmenu = true;
   return entries;
@@ -144,16 +159,22 @@ std::vector<ContextMenuControlEntry> MenuController::itemMenuEntries(const lucio
   const bool trash = request.targets.front().location.isTrash();
 
   add(Action::Open);
+  if (singleFolder && !single->symlink && singleLocation->administratorLocation()) {
+    add(Action::OpenAdmin);
+  }
   add(Action::OpenWith);
   if (single
       && singleLocation->isNative()
       && !trash
-      && (single->type == luciole::FileType::Regular || single->symlink)
-      && (luciole::entryAccess(*single).execute == true
-          || singleLocation->basename().value_or("").ends_with(".desktop"))) {
-    add(Action::RunProgram);
-    if (!singleLocation->basename().value_or("").ends_with(".desktop")) {
-      add(Action::RunInTerminal);
+      && (single->type == luciole::FileType::Regular || single->symlink)) {
+    const auto execute = luciole::entryAccess(*single).execute;
+    if (execute == true
+        || (!execute && single->details.mode && (*single->details.mode & 0111U) != 0)
+        || singleLocation->basename().value_or("").ends_with(".desktop")) {
+      add(Action::RunProgram);
+      if (!singleLocation->basename().value_or("").ends_with(".desktop")) {
+        add(Action::RunInTerminal);
+      }
     }
   }
   if (!trash && m_page.actionState(Action::Scripts, request).enabled) {
@@ -164,7 +185,7 @@ std::vector<ContextMenuControlEntry> MenuController::itemMenuEntries(const lucio
     add(Action::QuickPreview);
   }
   if (singleFolder) {
-    entries.push_back({.id = OpenIn, .label = "Open In", .hasSubmenu = true});
+    entries.push_back({.id = OpenIn, .label = "Open In", .hasSubmenu = true, .glyph = "folders"});
     if (!trash) {
       add(Action::TargetTerminal);
     }
@@ -178,27 +199,44 @@ std::vector<ContextMenuControlEntry> MenuController::itemMenuEntries(const lucio
          .label = "Paste into Folder",
          .enabled = !m_page.operationsBusy()
              && luciole::transferLocationSupported(*singleLocation)
-             && luciole::entryAccess(*single).write != false}
+             && luciole::entryAccess(*single).write != false,
+         .glyph = "clipboard"}
     );
   }
   if (m_page.hasOtherPane()) {
-    entries.push_back({.id = CopyToOther, .label = "Copy to Other Pane", .enabled = !m_page.operationsBusy()});
-    entries.push_back({.id = MoveToOther, .label = "Move to Other Pane", .enabled = !m_page.operationsBusy()});
+    entries.push_back(
+        {.id = CopyToOther, .label = "Copy to Other Pane", .enabled = !m_page.operationsBusy(), .glyph = "copy"}
+    );
+    entries.push_back(
+        {.id = MoveToOther, .label = "Move to Other Pane", .enabled = !m_page.operationsBusy(), .glyph = "arrow-right"}
+    );
   }
-  entries.push_back({.id = CopyLocation, .label = "Copy Location", .hasSubmenu = true});
+  entries.push_back({.id = CopyLocation, .label = "Copy Location", .hasSubmenu = true, .glyph = "file-text"});
   addSeparator(entries);
-  if (single != nullptr) {
-    if (luciole::isSupportedArchive(*singleLocation, single->contentType.value_or(""))) {
+  const bool archives = std::ranges::all_of(request.targets, [&model](const auto& target) {
+    const auto* entry = model.entry(target.id);
+    return entry
+        && entry->type == luciole::FileType::Regular
+        && !entry->symlink
+        && luciole::isSupportedArchive(entry->location(), entry->contentType.value_or(""));
+  });
+  if (archives) {
+    if (one) {
       add(Action::BrowseArchive);
-      add(Action::ExtractHere);
-      add(Action::ExtractTo);
     }
+    add(Action::ExtractHere);
+    add(Action::ExtractTo);
+  }
+  if (single != nullptr) {
     // Only useful when the item lives outside the shown folder (search results); otherwise it reopens this one.
     if (singleLocation->parent() != model.snapshot().location) {
       add(Action::ContainingFolder);
     }
     if (single->trashInfo().original) {
       add(Action::OriginalLocation);
+    }
+    if (single->symlink && !trash) {
+      add(Action::ShowLinkTarget);
     }
   }
   addSeparator(entries);
@@ -223,7 +261,10 @@ std::vector<ContextMenuControlEntry> MenuController::itemMenuEntries(const lucio
     add(Action::Compress);
     addSeparator(entries);
   }
-  for (const auto action : luciole::itemMenuDeletionActions(trash, m_page.settings().showPermanentDeletion)) {
+  const auto deletion = request.targets.front().location.isAdmin()
+      ? std::vector<Action>{Action::DeletePermanently}
+      : luciole::itemMenuDeletionActions(trash, m_page.settings().showPermanentDeletion);
+  for (const auto action : deletion) {
     add(action);
   }
   addSeparator(entries);
@@ -254,6 +295,12 @@ void MenuController::openFileMenu(std::optional<luciole::EntryId> id, float x, f
     }
   }
   auto entries = id ? itemMenuEntries(request) : folderMenuEntries(request);
+  const bool administratorShortcut = std::ranges::any_of(entries, [](const auto& entry) {
+    return entry.shortcut
+        && (entry.id == luciole::ActionRegistry::menuId(Action::OpenAdmin)
+            || entry.id == luciole::ActionRegistry::menuId(Action::OpenCurrentAdmin)
+            || entry.id == luciole::ActionRegistry::menuId(Action::LeaveAdmin));
+  });
   std::vector<std::pair<std::size_t, int>> submenus;
   for (std::size_t row = 0; row < entries.size(); ++row) {
     if (entries[row].hasSubmenu) {
@@ -262,10 +309,8 @@ void MenuController::openFileMenu(std::optional<luciole::EntryId> id, float x, f
   }
   showContextMenu(
       std::move(entries),
-      [this, request, x, y](int action) {
-        if (action == luciole::ActionRegistry::menuId(Action::SortMenu)) {
-          openSortMenu(LayoutRect{x, y, 1, 1}, false);
-        } else if (action == ClosePane) {
+      [this, request](int action) {
+        if (action == ClosePane) {
           m_page.requestWorkspace(WorkspaceCommand::ClosePane, std::nullopt, std::nullopt);
         } else if (action == PasteInto) {
           if (m_page.requestCurrent(request, luciole::ActionScope::Targets) && !m_page.operationsBusy()) {
@@ -281,7 +326,7 @@ void MenuController::openFileMenu(std::optional<luciole::EntryId> id, float x, f
           m_page.dispatchAction(*browserAction, request);
         }
       },
-      {x, y, 1, 1}
+      {x, y, 1, 1}, false, administratorShortcut ? 352.0F : 264.0F
   );
   if (!m_menu) {
     return;
@@ -302,17 +347,43 @@ void MenuController::openFileMenu(std::optional<luciole::EntryId> id, float x, f
       m_submenus.attach(row, entryId, [this, request, targets = id.has_value()] {
         showCopyLocationMenu(request, targets);
       });
+    } else if (entryId == luciole::ActionRegistry::menuId(Action::SortMenu)) {
+      m_submenus.attach(row, entryId, [this, request] {
+        m_submenus.show(
+            sortEntries(request),
+            [this, request](int id) {
+              if (const auto action = luciole::ActionRegistry::fromMenuId(id)) {
+                m_page.dispatchAction(*action, request);
+              }
+            },
+            264.0F
+        );
+      });
     }
   }
 }
 
 void MenuController::showOpenInMenu(const luciole::ActionRequest& request) {
+  const bool singleWindow = m_page.settings().singleWindow;
   std::vector<ContextMenuControlEntry> entries{
-      {.id = NewTab, .label = "New Tab"},
+      {.id = NewTab,
+       .label = "New Tab",
+       .glyph = "plus",
+       .shortcut = luciole::keybindShortcutOptionalLabel(luciole::KeybindCommand::OpenInNewTab)},
       // Without a second pane, the workspace splits the window to open one.
-      {.id = OtherPane, .label = m_page.hasOtherPane() ? "Other Pane" : "New Pane"},
-      {.id = NewWindow, .label = "New Window"}
+      {.id = OtherPane,
+       .label = m_page.hasOtherPane() ? "Other Pane" : "New Pane",
+       .glyph = "layout-sidebar-right",
+       .shortcut = luciole::keybindShortcutOptionalLabel(luciole::KeybindCommand::OpenInOtherPane)},
   };
+  if (!singleWindow) {
+    entries.push_back(
+        {.id = NewWindow,
+         .label = "New Window",
+         .glyph = "device-desktop",
+         .shortcut = luciole::keybindShortcutOptionalLabel(luciole::KeybindCommand::OpenInNewWindow)}
+    );
+  }
   m_submenus.show(
       std::move(entries),
       [this, request](int id) {
@@ -334,7 +405,7 @@ void MenuController::showOpenInMenu(const luciole::ActionRequest& request) {
             entry->navigationLocation(), std::nullopt
         );
       },
-      kShortSubmenuWidth
+      kOpenInSubmenuWidth
   );
 }
 
@@ -354,11 +425,79 @@ void MenuController::showCopyLocationMenu(const luciole::ActionRequest& request,
   );
 }
 
+void MenuController::openSeparatorMenu(std::size_t before, float x, float y) {
+  if (m_page.choosing()) {
+    return;
+  }
+  // The gap above or below the one this separator is drawn in, among the rows Places shows.
+  const auto neighbor = [this, before](bool up) -> std::optional<std::size_t> {
+    const luciole::SeparatorGaps gaps(m_pins);
+    const auto gap = gaps.gap(before);
+    const auto target = !gap ? std::nullopt : up ? gaps.previousShown(*gap) : gaps.nextShown(*gap);
+    return target && gaps.free(*target) ? target : std::nullopt;
+  };
+  const bool titled = !m_pins.separatorHeading(before).empty();
+  std::vector<ContextMenuControlEntry> entries{
+      {.id = 2, .label = "Move Up", .enabled = m_pins.editable() && neighbor(true).has_value(), .glyph = "arrow-up"},
+      {.id = 3,
+       .label = "Move Down",
+       .enabled = m_pins.editable() && neighbor(false).has_value(),
+       .glyph = "arrow-down"},
+      {.label = "", .separator = true},
+      {.id = 4,
+       .label = titled ? "Rename Heading…" : "Add Heading…",
+       .enabled = m_pins.editable(),
+       .glyph = titled ? "pencil" : "heading"},
+  };
+  if (titled) {
+    entries.push_back({.id = 5, .label = "Remove Heading", .enabled = m_pins.editable(), .glyph = "heading-off"});
+  }
+  entries.push_back({.label = "", .separator = true});
+  entries.push_back({.id = 1, .label = "Remove Separator", .enabled = m_pins.editable(), .glyph = "x"});
+  showContextMenu(
+      std::move(entries),
+      [this, before, neighbor](int action) {
+        if (!std::ranges::contains(m_pins.separators(), before)) {
+          m_page.actionError("This separator is no longer available.");
+          return;
+        }
+        if (action == 1) {
+          m_pins.removeSeparator(before);
+        } else if (action == 4) {
+          m_renamer.openSeparatorHeading(before);
+        } else if (action == 5) {
+          m_pins.setSeparatorHeading(before, {});
+        } else if (action == 2 || action == 3) {
+          if (const auto target = neighbor(action == 2)) {
+            m_pins.moveSeparatorTo(before, *target);
+          }
+        }
+      },
+      {x, y, 1, 1}
+  );
+}
+
 void MenuController::openPlaceMenu(const luciole::Bookmark& bookmark, float x, float y) {
   if (m_page.choosing()) {
     return;
   }
-  std::vector<ContextMenuControlEntry> entries{{.id = 1, .label = "Open"}};
+  std::vector<ContextMenuControlEntry> entries{{.id = 1, .label = "Open", .glyph = "folder-open"}};
+  if (bookmark.location == luciole::Location::network()) {
+    entries.push_back({.label = "", .separator = true});
+    entries.push_back({.id = 9, .label = "Hide Network", .glyph = "eye-off"});
+    showContextMenu(
+        std::move(entries),
+        [this](int action) {
+          if (action == 1) {
+            m_page.browser().open(luciole::Location::network());
+          } else if (action == 9) {
+            m_preferences.submit({{luciole::BrowserPreference::ShowNetwork, false}});
+          }
+        },
+        {x, y, 1, 1}
+    );
+    return;
+  }
   if (!m_pins.contains(bookmark.location)) {
     showContextMenu(
         std::move(entries), [this, location = bookmark.location](int) { m_page.browser().open(location); }, {x, y, 1, 1}
@@ -371,38 +510,54 @@ void MenuController::openPlaceMenu(const luciole::Bookmark& bookmark, float x, f
     if (found == pins.end()) {
       return std::nullopt;
     }
-    auto index = static_cast<std::size_t>(found - pins.begin());
-    while (previous ? index > 0 : index + 1 < pins.size()) {
-      index = previous ? index - 1 : index + 1;
-      if (m_page.settings().showNetwork || pins[index].location != luciole::Location::network()) {
-        return index;
-      }
+    const auto index = static_cast<std::size_t>(found - pins.begin());
+    return previous ? (index > 0 ? std::optional(index - 1) : std::nullopt)
+                    : (index + 1 < pins.size() ? std::optional(index + 1) : std::nullopt);
+  };
+  // The gap under this place, above the next row Places shows, if a separator can go there.
+  const auto below = [this, location = bookmark.location] -> std::optional<std::size_t> {
+    const auto& pins = m_pins.bookmarks();
+    const auto found = std::ranges::find(pins, location, &luciole::Bookmark::location);
+    if (found == pins.end()) {
+      return std::nullopt;
     }
-    return std::nullopt;
+    const luciole::SeparatorGaps gaps(m_pins);
+    const auto next = gaps.nextShown(static_cast<std::size_t>(found - pins.begin()));
+    return next && gaps.free(*next) ? next : std::nullopt;
   };
   {
     entries.push_back({.label = "", .separator = true});
-    if (!bookmark.location.isTrash() && bookmark.location != luciole::Location::network()) {
-      entries.push_back({.id = 2, .label = "Unpin", .enabled = m_pins.editable()});
-      entries.push_back({.id = 6, .label = "Rename place…", .enabled = m_pins.editable()});
-      entries.push_back({.id = 8, .label = "Change icon…", .enabled = m_pins.editable()});
+    if (!bookmark.location.isTrash()) {
+      entries.push_back({.id = 2, .label = "Unpin", .enabled = m_pins.editable(), .glyph = "pinned-off"});
+      entries.push_back({.id = 6, .label = "Rename Place…", .enabled = m_pins.editable(), .glyph = "pencil"});
+      entries.push_back({.id = 8, .label = "Change Icon…", .enabled = m_pins.editable(), .glyph = "paint"});
     }
-    entries.push_back({.id = 3, .label = "Move up", .enabled = m_pins.editable() && adjacent(true).has_value()});
-    entries.push_back({.id = 4, .label = "Move down", .enabled = m_pins.editable() && adjacent(false).has_value()});
+    entries.push_back(
+        {.id = 3, .label = "Move Up", .enabled = m_pins.editable() && adjacent(true).has_value(), .glyph = "arrow-up"}
+    );
+    entries.push_back(
+        {.id = 4,
+         .label = "Move Down",
+         .enabled = m_pins.editable() && adjacent(false).has_value(),
+         .glyph = "arrow-down"}
+    );
+    // A line under this row; the last row has nothing below it to separate.
+    entries.push_back(
+        {.id = 10,
+         .label = "Add Separator Below",
+         .enabled = m_pins.editable() && below().has_value(),
+         .glyph = "separator"}
+    );
   }
   entries.push_back({.label = "", .separator = true});
   if (bookmark.location == luciole::Location::trash()) {
-    entries.push_back({.id = 7, .label = "Empty Trash…", .enabled = false, .destructive = true});
+    entries.push_back({.id = 7, .label = "Empty Trash…", .enabled = false, .glyph = "trash-x", .destructive = true});
     entries.push_back({.label = "", .separator = true});
   }
-  if (bookmark.location == luciole::Location::network()) {
-    entries.push_back({.id = 9, .label = "Hide Network"});
-  } else {
-    entries.push_back({.id = 5, .label = "Properties"});
-  }
+  entries.push_back({.id = 5, .label = "Properties", .glyph = "info-circle"});
   showContextMenu(
       entries,
-      [this, bookmark, adjacent](int action) {
+      [this, bookmark, adjacent, below](int action) {
         if (!m_pins.contains(bookmark.location)) {
           m_page.actionError("This pin is no longer available.");
           return;
@@ -411,8 +566,6 @@ void MenuController::openPlaceMenu(const luciole::Bookmark& bookmark, float x, f
           m_page.browser().open(bookmark.location);
         } else if (action == 2) {
           m_pins.remove(bookmark.location);
-        } else if (action == 9 && bookmark.location == luciole::Location::network()) {
-          m_preferences.submit({{luciole::BrowserPreference::ShowNetwork, false}});
         } else if (action == 7 && bookmark.location == luciole::Location::trash()) {
           m_page.dispatchAction(Action::EmptyTrash);
         } else if (action == 6) {
@@ -422,6 +575,10 @@ void MenuController::openPlaceMenu(const luciole::Bookmark& bookmark, float x, f
         } else if (action == 3 || action == 4) {
           if (const auto index = adjacent(action == 3)) {
             m_pins.move(bookmark.location, *index);
+          }
+        } else if (action == 10) {
+          if (const auto target = below()) {
+            m_pins.addSeparator(*target);
           }
         } else if (action == 5) {
           luciole::DirectoryEntry entry{
@@ -449,6 +606,7 @@ void MenuController::openPlaceMenu(const luciole::Bookmark& bookmark, float x, f
         empty->enabled =
             count && *count > 0 && m_page.actionState(Action::EmptyTrash, m_page.actionRequest(false)).enabled;
       }
+      applyContextMenuIconPreference(entries, m_page.settings().contextMenuIcons);
       m_menu->setEntries(std::move(entries));
       m_page.popupSurface()->requestLayout();
     });
@@ -465,7 +623,7 @@ void MenuController::openBreadcrumbMenu(const luciole::Location& target, LayoutR
   for (const auto& crumb : luciole::locationBreadcrumbs(target)) {
     const auto index = targets->size();
     targets->push_back(crumb.location);
-    entries.push_back({.id = static_cast<int>(index), .label = crumb.label});
+    entries.push_back({.id = static_cast<int>(index), .label = crumb.label, .glyph = "folder"});
   }
   entries.push_back({.label = "", .separator = true});
   const auto request = m_page.actionRequest(false);
@@ -478,7 +636,7 @@ void MenuController::openBreadcrumbMenu(const luciole::Location& target, LayoutR
     entries.push_back(std::move(entry));
   }
   entries.push_back({.label = "", .separator = true});
-  entries.push_back({.label = "Sibling folders", .header = true});
+  entries.push_back({.label = "Sibling Folders", .header = true});
   entries.push_back({.label = "Loading folders…", .enabled = false});
   const auto activate = [this, context, target, targets](int id) {
     if (context != m_page.browser().contextSerial()) {
@@ -524,7 +682,7 @@ void MenuController::openBreadcrumbMenu(const luciole::Location& target, LayoutR
         }
         entries.pop_back();
         for (const auto& item : suggestions.items) {
-          entries.push_back({.id = static_cast<int>(targets->size()), .label = item.label});
+          entries.push_back({.id = static_cast<int>(targets->size()), .label = item.label, .glyph = "folder"});
           targets->push_back(item.location);
         }
         if (suggestions.items.empty()) {
@@ -556,11 +714,15 @@ void MenuController::revealHighlight() {
 }
 
 void MenuController::key(const KeyboardEvent& event) {
+  using K = luciole::KeybindCommand;
+  const bool cancel = luciole::keybindMatches(K::Cancel, event.sym, event.modifiers);
+  const bool focusNext = luciole::keybindMatches(K::FocusNext, event.sym, event.modifiers);
+  const bool focusPrevious = luciole::keybindMatches(K::FocusPrevious, event.sym, event.modifiers);
   if (m_menu == nullptr) {
-    if (event.pressed && KeySymbol::isEscape(event.sym)) {
+    if (event.pressed && cancel) {
       m_page.dismissPopup();
-    } else if (event.pressed && KeySymbol::isTab(event.sym)) {
-      (void)m_page.popupDispatcher().cycleTabFocus((event.modifiers & KeyMod::Shift) != 0);
+    } else if (event.pressed && (focusNext || focusPrevious)) {
+      (void)m_page.popupDispatcher().cycleTabFocus(focusPrevious);
     } else {
       m_page.popupDispatcher().keyEvent(event.sym, event.utf32, event.modifiers, event.pressed, event.preedit);
     }
@@ -569,24 +731,24 @@ void MenuController::key(const KeyboardEvent& event) {
   if (m_submenus.key(event)) {
     return;
   }
-  if (!event.pressed) {
+  if (!event.pressed || event.preedit) {
     return;
   }
-  if (KeySymbol::isEscape(event.sym)) {
+  if (cancel) {
     m_page.dismissPopup();
-  } else if (KeySymbol::isUp(event.sym)) {
+  } else if (luciole::keybindMatches(K::MoveUp, event.sym, event.modifiers)) {
     if (m_menu->moveHighlight(-1)) {
       revealHighlight();
       m_page.popupSurface()->requestRedraw();
     }
-  } else if (KeySymbol::isDown(event.sym)) {
+  } else if (luciole::keybindMatches(K::MoveDown, event.sym, event.modifiers)) {
     if (m_menu->moveHighlight(1)) {
       revealHighlight();
       m_page.popupSurface()->requestRedraw();
     }
-  } else if (KeySymbol::isRight(event.sym)) {
+  } else if (luciole::keybindMatches(K::MoveRight, event.sym, event.modifiers)) {
     m_submenus.openHighlighted();
-  } else if (KeySymbol::isEnter(event.sym) && !m_submenus.openHighlighted()) {
+  } else if (luciole::keybindMatches(K::Validate, event.sym, event.modifiers) && !m_submenus.openHighlighted()) {
     (void)m_menu->activateHighlighted();
   }
 }
@@ -603,6 +765,7 @@ void MenuController::showContextMenu(
 ) {
   m_columns.cancelGesture();
   m_page.cancelDrag();
+  applyContextMenuIconPreference(entries, m_page.settings().contextMenuIcons);
   auto menu = std::make_unique<ContextMenuControl>();
   auto* control = menu.get();
   const bool compact = m_page.settings().compactMenus;
@@ -619,12 +782,13 @@ void MenuController::showContextMenu(
   const auto activate = [this, action = std::move(action)](const ContextMenuControlEntry& entry) {
     const int id = entry.id;
     const std::weak_ptr<int> lifetime = m_lifetime;
-    m_page.dismissPopup();
+    // The action runs before the close: clipboard actions need the menu's keyboard focus for their serial.
     DeferredCall::callLater([lifetime, action, id] {
       if (!lifetime.expired()) {
         action(id);
       }
     });
+    m_page.dismissPopup();
   };
   control->setOnActivate(activate);
   ScrollView* scroll = nullptr;
@@ -648,53 +812,124 @@ void MenuController::showContextMenu(
   m_scroll = scroll;
 }
 
+void MenuController::openToolbarMenu(const LayoutRect& anchor, luciole::ToolbarItem item) {
+  using luciole::ToolbarItem;
+  using P = luciole::BrowserPreference;
+  constexpr int kMoveLeft = 1, kMoveRight = 2, kResetOrder = 3, kFirstToggle = 10;
+  const auto& settings = m_page.settings();
+  const int left = Style::rtl() ? 1 : -1;
+  const auto shown = [this](ToolbarItem candidate) { return m_page.toolbarItemShown(candidate); };
+  const auto moved = [&settings, item, shown](int direction) {
+    return luciole::moveToolbarItem(settings.toolbarOrder, item, direction, shown);
+  };
+  // The buttons Settings can hide, each with its Settings label and the preference that shows it.
+  const std::array<std::pair<std::string_view, luciole::PreferenceKey<bool>>, 5> toggles{
+      {{"Sidebar Button", P::ShowSidebarButton},
+       {"Parent Folder Button", P::ShowParentButton},
+       {"New Folder Button", P::ShowNewFolderButton},
+       {"Sort Button", P::ShowSortButton},
+       {"View Switch", P::ShowViewSwitch}}
+  };
+  std::vector<ContextMenuControlEntry> entries{
+      {.id = kMoveLeft, .label = "Move Left", .enabled = moved(left).has_value(), .glyph = "arrow-left"},
+      {.id = kMoveRight, .label = "Move Right", .enabled = moved(-left).has_value(), .glyph = "arrow-right"},
+      {.label = "", .separator = true}
+  };
+  for (std::size_t index = 0; index < toggles.size(); ++index) {
+    const auto& [label, key] = toggles[index];
+    entries.push_back(
+        {.id = kFirstToggle + static_cast<int>(index),
+         .label = std::string(label),
+         .checkmark = true,
+         .toggleState = luciole::preferenceValue(settings, key) ? 1 : 0}
+    );
+  }
+  entries.push_back({.label = "", .separator = true});
+  entries.push_back(
+      {.id = kResetOrder,
+       .label = "Reset Button Order",
+       .enabled = settings.toolbarOrder != luciole::kDefaultToolbarOrder,
+       .glyph = "refresh"}
+  );
+  showContextMenu(
+      std::move(entries),
+      [this, toggles, moved, left](int id) {
+        if (id == kMoveLeft || id == kMoveRight) {
+          if (const auto order = moved(id == kMoveLeft ? left : -left)) {
+            m_preferences.submit({{P::ToolbarOrder, *order}});
+          }
+        } else if (id == kResetOrder) {
+          m_preferences.submit({{P::ToolbarOrder, luciole::kDefaultToolbarOrder}});
+        } else if (id >= kFirstToggle && id < kFirstToggle + static_cast<int>(toggles.size())) {
+          const auto key = toggles[static_cast<std::size_t>(id - kFirstToggle)].second;
+          m_preferences.submit({{key, !luciole::preferenceValue(m_page.settings(), key)}});
+        }
+      },
+      anchor
+  );
+}
+
 void MenuController::openColumnsMenu(const LayoutRect& anchor, std::optional<luciole::DetailsColumn> column) {
   std::vector<ContextMenuControlEntry> entries{
-      {.label = "Name", .enabled = false, .checkmark = true, .toggleState = 1}
+      {.label = "Name", .enabled = false, .checkmark = true, .toggleState = 1, .glyph = "text-caption"}
   };
   for (const auto candidate : m_columns.columnOrder()) {
     entries.push_back(
         {.id = static_cast<int>(candidate) + 1,
          .label = std::string(luciole::detailsColumnLabel(candidate)),
          .checkmark = true,
-         .toggleState = luciole::detailsColumnVisible(m_columns.columnVisibility(), candidate) ? 1 : 0}
+         .toggleState = luciole::detailsColumnVisible(m_columns.columnVisibility(), candidate) ? 1 : 0,
+         .glyph = std::string(luciole::detailsColumnGlyph(candidate))}
     );
   }
   entries.push_back({.label = "", .separator = true});
   entries.push_back(
-      {.id = 100, .label = "Show all columns", .enabled = m_columns.columnVisibility() != luciole::allDetailsColumns()}
+      {.id = 100,
+       .label = "Show All Columns",
+       .enabled = m_columns.columnVisibility() != luciole::allDetailsColumns(),
+       .glyph = "select-all"}
   );
   entries.push_back(
       {.id = 106,
-       .label = "Reset column visibility",
-       .enabled = m_columns.columnVisibility() != luciole::DetailsColumnVisibility{}}
+       .label = "Reset Column Visibility",
+       .enabled = m_columns.columnVisibility() != luciole::DetailsColumnVisibility{},
+       .glyph = "eye"}
   );
   const int left = Style::rtl() ? 1 : -1;
   if (column) {
     entries.push_back({.label = "", .separator = true});
     entries.push_back(
-        {.id = 101, .label = "Move left", .enabled = m_columns.movedColumnOrder(*column, left).has_value()}
+        {.id = 101,
+         .label = "Move Left",
+         .enabled = m_columns.movedColumnOrder(*column, left).has_value(),
+         .glyph = "arrow-left"}
     );
     entries.push_back(
-        {.id = 102, .label = "Move right", .enabled = m_columns.movedColumnOrder(*column, -left).has_value()}
+        {.id = 102,
+         .label = "Move Right",
+         .enabled = m_columns.movedColumnOrder(*column, -left).has_value(),
+         .glyph = "arrow-right"}
     );
   }
   entries.push_back({.label = "", .separator = true});
   entries.push_back(
       {.id = 103,
-       .label = "Reset column order",
-       .enabled = m_columns.columnOrder() != luciole::kDefaultDetailsColumnOrder}
+       .label = "Reset Column Order",
+       .enabled = m_columns.columnOrder() != luciole::kDefaultDetailsColumnOrder,
+       .glyph = "refresh"}
   );
   const std::size_t widthIndex = column ? static_cast<std::size_t>(*column) + 1 : 0;
   entries.push_back(
       {.id = 104,
-       .label = "Reset column width",
-       .enabled = m_columns.columnWidths()[widthIndex] != luciole::kDefaultDetailsColumnWidths[widthIndex]}
+       .label = "Reset Column Width",
+       .enabled = m_columns.columnWidths()[widthIndex] != luciole::kDefaultDetailsColumnWidths[widthIndex],
+       .glyph = "text-size"}
   );
   entries.push_back(
       {.id = 105,
-       .label = "Reset all column widths",
-       .enabled = m_columns.columnWidths() != luciole::kDefaultDetailsColumnWidths}
+       .label = "Reset All Column Widths",
+       .enabled = m_columns.columnWidths() != luciole::kDefaultDetailsColumnWidths,
+       .glyph = "clear-all"}
   );
   showContextMenu(
       std::move(entries),
@@ -727,24 +962,33 @@ void MenuController::openColumnsMenu(const LayoutRect& anchor, std::optional<luc
   );
 }
 
-void MenuController::showActionMenu(
-    std::initializer_list<std::optional<Action>> actions, bool radio, bool back, std::optional<LayoutRect> anchor,
-    bool alignLeft
-) {
-  const auto request = m_page.actionRequest(false);
+std::vector<ContextMenuControlEntry> MenuController::sortEntries(const luciole::ActionRequest& request) const {
   std::vector<ContextMenuControlEntry> entries;
-  if (back) {
-    entries.push_back(actionEntry(Action::MenuBack, request));
-    entries.push_back({.label = "", .separator = true});
+  const auto add = [&](Action action, bool radio) { entries.push_back(actionEntry(action, request, radio)); };
+  for (const auto action :
+       {Action::SortName, Action::SortType, Action::SortSize, Action::SortModified, Action::SortAccessed,
+        Action::SortCreated, Action::SortOwner, Action::SortGroup, Action::SortPermissions, Action::SortLocation}) {
+    add(action, true);
   }
-  for (const auto action : actions) {
-    if (action) {
-      entries.push_back(
-          actionEntry(*action, request, radio && *action != Action::FoldersFirst && *action != Action::HiddenLast)
-      );
-    } else {
-      entries.push_back({.label = "", .separator = true});
-    }
+  addSeparator(entries);
+  add(Action::Ascending, true);
+  add(Action::Descending, true);
+  addSeparator(entries);
+  add(Action::FoldersFirst, false);
+  add(Action::HiddenLast, false);
+  if (m_page.browser().folderView()) {
+    addSeparator(entries);
+    add(Action::ResetFolderView, false);
+  }
+  return entries;
+}
+
+void MenuController::showActionMenu(
+    std::vector<ContextMenuControlEntry> entries, const luciole::ActionRequest& request, bool back,
+    std::optional<LayoutRect> anchor
+) {
+  if (back) {
+    entries.insert(entries.begin(), {actionEntry(Action::MenuBack, request), {.label = "", .separator = true}});
   }
   showContextMenu(
       std::move(entries),
@@ -753,28 +997,30 @@ void MenuController::showActionMenu(
         if (!action) {
           return;
         }
+        // Closed first: Back reopens the main menu, and the check below must only see popups the action opened.
+        m_page.closePopup();
         m_page.dispatchAction(*action, request);
         if (!m_page.popupSurface() && *action != Action::Search && *action != Action::EditLocation) {
           m_page.focusFileList();
         }
       },
-      anchor.value_or(m_page.menuAnchor()), alignLeft
+      anchor.value_or(m_page.menuAnchor()), true
   );
 }
 
-void MenuController::openSortMenu(std::optional<LayoutRect> anchor, bool alignLeft) {
-  showActionMenu(
-      {Action::SortName, Action::SortType, Action::SortSize, Action::SortModified, Action::SortAccessed,
-       Action::SortCreated, Action::SortOwner, Action::SortGroup, Action::SortPermissions, Action::SortLocation,
-       std::nullopt, Action::Ascending, Action::Descending, std::nullopt, Action::FoldersFirst, Action::HiddenLast},
-      true, !anchor.has_value(), anchor, alignLeft
-  );
+void MenuController::openSortMenu(std::optional<LayoutRect> anchor) {
+  const auto request = m_page.actionRequest(false);
+  showActionMenu(sortEntries(request), request, !anchor.has_value(), anchor);
 }
 
 void MenuController::openSelectionMenu() {
-  showActionMenu(
-      {Action::SelectAll, Action::InvertSelection, Action::SelectPattern, Action::ClearSelection}, false, true
-  );
+  const auto request = m_page.actionRequest(false);
+  std::vector<ContextMenuControlEntry> entries;
+  for (const auto action :
+       {Action::SelectAll, Action::InvertSelection, Action::SelectPattern, Action::ClearSelection}) {
+    entries.push_back(actionEntry(action, request));
+  }
+  showActionMenu(std::move(entries), request, true);
 }
 
 void MenuController::openMenu() {
@@ -786,11 +1032,26 @@ void MenuController::openMenu() {
     return;
   }
   std::vector<ContextMenuControlEntry> entries{
-      {.id = 9000, .label = "New Tab", .shortcut = "Ctrl+T"},
-      {.id = 9001, .label = "New Window", .shortcut = "Ctrl+N"},
-      {.id = 9002, .label = "Split View", .shortcut = "F3"},
-      {.label = "", .separator = true}
+      {.id = 9000,
+       .label = "New Tab",
+       .glyph = "plus",
+       .shortcut = luciole::keybindShortcutOptionalLabel(luciole::KeybindCommand::NewTab)},
   };
+  if (!m_page.settings().singleWindow) {
+    entries.push_back(
+        {.id = 9001,
+         .label = "New Window",
+         .glyph = "device-desktop",
+         .shortcut = luciole::keybindShortcutOptionalLabel(luciole::KeybindCommand::NewWindow)}
+    );
+  }
+  entries.push_back(
+      {.id = 9002,
+       .label = "Split View",
+       .glyph = "columns",
+       .shortcut = luciole::keybindShortcutOptionalLabel(luciole::KeybindCommand::SplitView)}
+  );
+  entries.push_back({.label = "", .separator = true});
   const auto request = m_page.actionRequest(true);
   entries.push_back(actionEntry(Action::Undo, request));
   entries.push_back(actionEntry(Action::Redo, request));
@@ -798,6 +1059,9 @@ void MenuController::openMenu() {
   entries.push_back(actionEntry(Action::Search, request));
   for (const auto action : {Action::Grid, Action::List, Action::Miller}) {
     entries.push_back(actionEntry(action, request, true));
+  }
+  if (m_page.browser().folderView()) {
+    entries.push_back(actionEntry(Action::ResetFolderView, request));
   }
   entries.push_back({.label = "", .separator = true});
   entries.push_back(actionEntry(

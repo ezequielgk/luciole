@@ -9,6 +9,7 @@
 #include "app/window_move_gesture.h"
 #include "browser/tab_workspace.h"
 #include "config/state_store.h"
+#include "core/timer_manager.h"
 #include "thumbnails/thumbnail_service.h"
 #include "ui/palette.h"
 
@@ -49,10 +50,22 @@ class WorkspaceApplication {
     luciole::TabId revealedTab = 0;
     std::uint32_t revealedTabWidth = 0;
     std::vector<std::pair<luciole::TabId, std::string>> labels;
+    // The title last sent to the compositor; browser windows start as "Luciole".
+    std::string title = "Luciole";
     std::vector<luciole::TabId> mounted;
     luciole::TabId chromeOwner = 0;
     std::optional<luciole::TabId> pressedTab;
     float pressX = 0, pressY = 0;
+    // Where the press landed inside the pressed tab, so its dragged copy keeps that point under the pointer.
+    float grabX = 0, grabY = 0;
+    // A dragged tab's copy that follows the pointer, and the marker where it will land.
+    Flex* tabGhost = nullptr;
+    Label* tabGhostLabel = nullptr;
+    Box* tabDropMarker = nullptr;
+    // Scrolls the tab bar while a dragged tab or hovered pointer is held near either end of it.
+    Timer tabEdgeScroll;
+    Timer tabHoverDelay;
+    int tabHoverDirection = 0;
     // A left press on empty tab strip, until it becomes a window move.
     WindowMoveGesture stripMove;
     bool tabDrag = false, resizing = false, closed = false;
@@ -100,6 +113,8 @@ private:
   void clearExternalDrops();
   static void dispatch(InputDispatcher& dispatcher, const PointerEvent& event);
   luciole::WindowId newWindow(std::unique_ptr<FileChooserSession> chooser = nullptr);
+  // The window external opens reuse in single-window mode: the focused one, else the first live browser window.
+  luciole::WindowId browsingWindow() const;
   luciole::TabId newTab(
       luciole::WindowId window, std::optional<luciole::Location> location, luciole::TabId duplicate = 0,
       bool activate = true
@@ -126,9 +141,32 @@ private:
   void saveWindows(std::vector<luciole::SavedWindow> windows);
   // A pending move from an empty tab strip press; true when it consumed the event.
   bool stripMovePointer(Host& host, const PointerEvent& event);
+  // Motion and release of a press held on a tab: reorders it, or detaches it into a new window. True when handled.
+  bool tabDragPointer(Host& host, const PointerEvent& event, float x, float y);
+  // The position `tab`, dropped at `x`, takes among the window's other tabs.
+  static std::size_t tabDropIndex(const Host& host, luciole::TabId tab, float x);
+  // True when a tab of `host` dropped at `y` opens in a new window rather than moving within the strip.
+  bool tabDetaches(const Host& host, float y) const;
+  // How far the tab bar scrolls per step while a dragged tab or hovered pointer is held near its ends; 0 elsewhere.
+  float tabEdgeScrollSpeed(const Host& host) const;
+  // Starts or stops scrolling the tab bar for the dragged tab's or the resting pointer's position.
+  void updateTabEdgeScroll(Host& host);
+  // Starts the dwell timer for edge-hover scrolling.
+  void updateTabHoverScroll(Host& host);
+  // Cancels pending dwell delay or active edge-hover scroll.
+  void cancelTabHoverScroll(Host& host);
+  // Handles pointer events over the tab strip. Returns true when consumed.
+  bool stripPointer(Host& host, const PointerEvent& event, float x, float y);
+  // Adds the dragged tab's copy and its drop marker to the window's scene.
+  static void buildTabDrag(Host& host);
+  // Shows the dragged tab's copy under the pointer and, while it would reorder, the marker where it lands.
+  void layoutTabDrag(Host& host, Renderer& renderer) const;
   void tabMenu(Host& host, luciole::TabId tab, float x, float y);
   static Button::ButtonPalette closeTabPalette(ColorRole foreground);
   void rebuildStrip(Host& host, const luciole::TabWindow& window);
+  // With browser.show_folder_in_title, names the window after its active pane's tab label; otherwise "Luciole".
+  // FileChooser windows keep the title their request asked for.
+  void syncWindowTitle(Host& host);
   void syncTooltip(Host& host);
   // The window dispatcher's focus moved: the pages hear it and the pane that holds it becomes the active one.
   void focusChanged(Host& host, InputArea* focused);
@@ -146,6 +184,8 @@ private:
   AnimationManager m_animations;
   luciole::ViewPreferenceWriter m_preferences;
   luciole::PinService m_pins;
+  // Declared before m_pages, which read it.
+  luciole::FolderViewService m_folderViews;
   std::vector<luciole::SavedWindow> m_savedWindows;
   std::optional<std::vector<luciole::SavedWindow>> m_pendingWindows;
   luciole::DriveMonitor m_drives;

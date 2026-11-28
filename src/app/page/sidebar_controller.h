@@ -4,6 +4,7 @@
 #include "browser/job_routing.h"
 #include "fs/location.h"
 #include "fs/trash_availability.h"
+#include "model/adaptive_sidebar.h"
 #include "model/directory_options.h"
 #include "render/scene/input_dispatcher.h"
 
@@ -20,6 +21,7 @@ namespace luciole {
   class PlacesSidebar;
   class ViewPreferenceWriter;
   struct Bookmark;
+  struct PinSlot;
   struct BrowserSettings;
 } // namespace luciole
 
@@ -29,8 +31,12 @@ class DragDropController;
 class InputArea;
 class MenuController;
 class PageContext;
+class PropertiesController;
 class RenameController;
 class Renderer;
+class Flex;
+class Button;
+struct KeyboardEvent;
 
 // The places sidebar: its pins and devices, showing and hiding it, resizing it by pointer or keyboard, the pin
 // drop line, and handing the sidebar to the window, which lays it out beside the pages.
@@ -41,16 +47,25 @@ public:
   SidebarController(
       PageContext& page, luciole::PinService& pins, luciole::DriveMonitor& drives,
       luciole::ViewPreferenceWriter& preferences, AnimationManager& animations, MenuController& menus,
-      RenameController& renamer, DragDropController& drags
+      RenameController& renamer, PropertiesController& properties, DragDropController& drags
   );
+  ~SidebarController();
 
   // Takes the sidebar settings of a new page.
   void load(const luciole::BrowserSettings& settings);
   // Takes the sidebar settings that changed; `force` takes them all.
   void applySettings(const luciole::BrowserSettings& before, const luciole::BrowserSettings& settings, bool force);
 
-  bool visible() const { return m_showSidebar; }
+  bool visible() const { return m_state.visible(); }
   void setVisible(bool visible, bool persist = true);
+  void toggle();
+  void dismissDrawer();
+  bool drawerOpen() const { return m_state.compact() && m_state.visible(); }
+  bool drawerContains(float x, float y) const;
+  bool key(const KeyboardEvent& event);
+  void prepareWidth(float width);
+  void arrange(Renderer& renderer, float top, float height);
+  std::unique_ptr<Button> buildToggle();
   // Width the window reserves for the sidebar, and the width of the sidebar controls in it.
   float width() const;
   float controlWidth() const;
@@ -76,7 +91,7 @@ public:
   // Focuses the entry for `location` once no popup or overlay is open.
   void focusPlace(luciole::Location location) { m_restorePlaceFocus = std::move(location); }
   // Pins `bookmarks` before the pin at `before`, or reports why pins cannot change.
-  void pinFolders(std::vector<luciole::Bookmark> bookmarks, std::size_t before);
+  void pinFolders(std::vector<luciole::Bookmark> bookmarks, std::size_t before, bool belowSeparator = false);
 
   // Scene: the places list and the resize handle, which the page places beside the file pane and detaches once
   // the page root exists, and the pin drop line for the drag overlay.
@@ -85,24 +100,27 @@ public:
   void detach();
   std::unique_ptr<Box> buildDropLine();
   void hideDropLine();
-  void showDropLine(Renderer& renderer, std::size_t slot);
+  void showDropLine(Renderer& renderer, luciole::PinSlot slot);
 
   // BrowserPage::syncBrowser(): highlights the current folder.
   void sync(const std::optional<luciole::Location>& location);
   // Frame slot in BrowserPage::prepareFrame(): the resize line follows hover and focus.
   void onFrame();
   // Layout hooks in BrowserPage::prepareFrame(), in this order.
-  // Rebuilds a changed list; returns the focus inside it to restore afterwards.
-  std::optional<InputDispatcher::TabFocusSnapshot> invalidate();
+  // Rebuilds a changed list and keeps the focus inside it for restoreFocus(); returns whether it did.
+  // BrowserPage::prepareSidebar() also calls it, before the window arranges the sidebar.
+  bool invalidate();
   void layout();
   void layoutResizeLine(Renderer& renderer);
-  // Restores the focus `invalidate()` captured, then a pending place focus unless `covered`.
-  void restoreFocus(std::optional<InputDispatcher::TabFocusSnapshot> focus, bool covered);
+  // Restores the focus `invalidate()` kept, then a pending place focus unless `covered`.
+  void restoreFocus(bool covered);
 
 private:
   static constexpr float kGapInset = (kWorkspaceInset - kHandleWidth) * 0.5F;
 
   int maximumWidth() const;
+  void revealDrawer();
+  void focusDrawer();
   void resize(int width, bool persist);
   void openDrive(const std::string& key);
   void removeDrive(const std::string& key);
@@ -117,11 +135,20 @@ private:
   AnimationManager& m_animations;
   MenuController& m_menus;
   RenameController& m_renamer;
+  PropertiesController& m_properties;
   DragDropController& m_drags;
   luciole::PlacesSidebar* m_places = nullptr;
   bool m_placesDirty = true;
   int m_sidebarWidth = luciole::kDefaultSidebarWidth;
-  bool m_showSidebar = true;
+  luciole::AdaptiveSidebar m_state;
+  float m_reveal = 0;
+  float m_scrimOpacity = 0;
+  bool m_focusDrawer = false;
+  Flex* m_sidebarPanel = nullptr;
+  InputArea* m_drawerScrim = nullptr;
+  Box* m_scrimFill = nullptr;
+  Button* m_toggle = nullptr;
+  bool m_showToggle = true;
   bool m_sidebarTree = false;
   bool m_showDrives = true;
   bool m_showNetwork = true;
@@ -141,4 +168,5 @@ private:
   Node* m_sidebarBundle = nullptr;
   std::unique_ptr<Node> m_detachedSidebar;
   std::optional<luciole::Location> m_restorePlaceFocus;
+  std::optional<InputDispatcher::TabFocusSnapshot> m_placesFocus;
 };

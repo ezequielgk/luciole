@@ -18,6 +18,7 @@
 #include <set>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -215,6 +216,9 @@ namespace {
               ":{}{}{}:{}:{}\n", dir.size, dir.scalable ? ":scalable:" : ":fixed:", dir.theme, dir.minSize, dir.maxSize
           )
       );
+      signature.add("context:");
+      signature.add(dir.context);
+      signature.add("\n");
     }
     for (const auto& dir : plan.pixmapDirs) {
       appendPathIdentity(signature, "pixmap:", dir);
@@ -363,6 +367,7 @@ namespace {
       int minSize = 0;
       int threshold = 2;
       std::string type = "Threshold";
+      std::string context;
       bool scalable = false;
     };
 
@@ -397,6 +402,9 @@ namespace {
       if (const auto it = section->find("Type"); it != section->end()) {
         entry.type = it->second;
         entry.scalable = (entry.type == "Scalable" || entry.type == "Threshold");
+      }
+      if (const auto it = section->find("Context"); it != section->end()) {
+        entry.context = it->second;
       }
       if (const auto it = section->find("MaxSize"); it != section->end()) {
         try {
@@ -452,7 +460,8 @@ namespace {
               .scalable = entry.scalable,
               .theme = {},
               .minSize = minSize,
-              .maxSize = std::max(minSize, maxSize)
+              .maxSize = std::max(minSize, maxSize),
+              .context = entry.context
           }
       );
     }
@@ -509,7 +518,8 @@ namespace {
                   .scalable = name.contains("scalable"),
                   .theme = themeName,
                   .minSize = sizeFromDirName(name),
-                  .maxSize = sizeFromDirName(name)
+                  .maxSize = sizeFromDirName(name),
+                  .context = {}
               }
           );
         }
@@ -523,7 +533,8 @@ namespace {
                   .scalable = dir.scalable,
                   .theme = themeName,
                   .minSize = dir.minSize,
-                  .maxSize = dir.maxSize
+                  .maxSize = dir.maxSize,
+                  .context = dir.context
               }
           );
         }
@@ -752,14 +763,12 @@ std::string IconResolver::findIcon(const std::string& name, int targetSize) cons
       }
     }
   } else {
-    // Search dirs are grouped by theme; stop at the end of the first theme with
-    // a match. Within it an SVG wins; among bitmaps, prefer the smallest theme
-    // size that is still >= the requested size (gentle downscale); otherwise the
-    // largest available (least upscaling). Unknown-size dirs are a last resort.
+    // Choose the size-specific drawing before its format. SVG variants can have different
+    // detail and pixel alignment, so the large scalable drawing is not always the sharpest.
     std::string best;
     std::string_view theme;
-    int bestSize = 0;
-    bool bestIsUpscale = true;
+    using Score = std::tuple<bool, bool, std::int64_t, std::int64_t, bool>;
+    std::optional<Score> bestScore;
     for (const auto& dir : m_plan->searchDirs) {
       if (dir.theme != theme) {
         if (!best.empty()) {
@@ -770,30 +779,26 @@ std::string IconResolver::findIcon(const std::string& name, int targetSize) cons
       if (!dir.exists) {
         continue;
       }
-      std::string svg = dir.path + name + ".svg";
-      if (pathExists(svg)) {
-        return svg;
-      }
-      std::string png = dir.path + name + ".png";
-      if (!pathExists(png)) {
-        continue;
-      }
-      const int size = dir.size;
-      const bool isUpscale = size < targetSize; // size 0 (unknown) counts as upscale
-      bool better = false;
-      if (best.empty()) {
-        better = true;
-      } else if (bestIsUpscale != isUpscale) {
-        better = !isUpscale; // a downscale source always beats an upscale one
-      } else if (isUpscale) {
-        better = size > bestSize; // upscaling: the bigger the source the better
-      } else {
-        better = size < bestSize; // downscaling: the closer to target the better
-      }
-      if (better) {
-        best = std::move(png);
-        bestSize = size;
-        bestIsUpscale = isUpscale;
+      const std::int64_t minimum = dir.minSize > 0 ? dir.minSize : dir.size;
+      const std::int64_t maximum = dir.maxSize > 0 ? dir.maxSize : dir.size;
+      const bool matches = minimum > 0 && targetSize >= minimum && targetSize <= maximum;
+      const auto distance = dir.size <= 0 ? std::numeric_limits<std::int64_t>::max()
+          : targetSize < minimum          ? minimum - targetSize
+          : targetSize > maximum          ? targetSize - maximum
+                                          : 0;
+      const auto nominalDistance = std::abs(static_cast<std::int64_t>(dir.size) - targetSize);
+      for (const auto* extension : {".svg", ".png"}) {
+        const Score score{
+            !matches, maximum < targetSize, distance, nominalDistance, extension == std::string_view(".png")
+        };
+        if (bestScore && score >= *bestScore) {
+          continue;
+        }
+        std::string path = dir.path + name + extension;
+        if (pathExists(path)) {
+          best = std::move(path);
+          bestScore = score;
+        }
       }
     }
     if (!best.empty()) {
@@ -821,4 +826,69 @@ std::string IconResolver::findIcon(const std::string& name, int targetSize) cons
   }
 
   return {};
+}
+
+std::vector<ThemedIcon> IconResolver::listThemeIcons() {
+  // A large theme takes a few hundred ms to walk; reopening the picker reuses the list until the theme changes.
+  static std::mutex mutex;
+  static std::optional<std::pair<std::uint64_t, std::vector<ThemedIcon>>> cached;
+  const std::scoped_lock lock(mutex);
+  IconResolver resolver;
+  resolver.ensureFresh();
+  if (cached && cached->first == resolver.m_generation) {
+    return cached->second;
+  }
+  const auto plan = resolver.m_plan;
+  if (!plan) {
+    return {};
+  }
+  struct SearchPath {
+    std::string path;
+    std::string context;
+  };
+  std::vector<SearchPath> dirs;
+  dirs.reserve(plan->searchDirs.size() + plan->baseDirs.size() + plan->pixmapDirs.size());
+  for (const auto& dir : plan->searchDirs) {
+    if (dir.exists) {
+      dirs.push_back({dir.path, dir.context});
+    }
+  }
+  // Base and pixmap dirs carry no trailing slash in the plan; findIcon formats them with one.
+  // They have no index.theme context: icons found only there list as unthemed.
+  for (const auto& dir : plan->baseDirs) {
+    dirs.push_back({dir + '/', {}});
+  }
+  for (const auto& dir : plan->pixmapDirs) {
+    dirs.push_back({dir + '/', {}});
+  }
+  std::unordered_set<std::string> seen;
+  std::vector<ThemedIcon> names;
+  std::error_code ec;
+  for (const auto& dir : dirs) {
+    fs::directory_iterator items(dir.path, fs::directory_options::skip_permission_denied, ec);
+    if (ec) {
+      ec.clear();
+      continue;
+    }
+    for (const auto& item : items) {
+      auto stem = item.path().filename().string();
+      if (!stem.ends_with(".svg") && !stem.ends_with(".png")) {
+        continue;
+      }
+      stem.resize(stem.size() - 4);
+      // Dedupe before the type check: it stats every symlink, and symlinked themes repeat each name per size.
+      if (stem.empty() || seen.contains(stem)) {
+        continue;
+      }
+      if (!item.is_regular_file(ec)) {
+        ec.clear();
+        continue;
+      }
+      seen.insert(stem);
+      names.push_back({std::move(stem), dir.context});
+    }
+  }
+  std::ranges::sort(names, {}, &ThemedIcon::name);
+  cached.emplace(resolver.m_generation, names);
+  return names;
 }

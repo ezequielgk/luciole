@@ -32,6 +32,36 @@ bool ProgramController::current(const luciole::ActionRequest& request) const {
   return m_page.visible() && m_page.requestCurrent(request, luciole::ActionScope::Targets);
 }
 
+void ProgramController::open(const luciole::ActionRequest& request, std::function<void()> openDocument) {
+  if (!current(request) || request.targets.size() != 1 || busy()) {
+    return;
+  }
+  m_launch = luciole::CancelToken{};
+  const auto token = m_launch;
+  ++m_pending;
+  const std::weak_ptr<int> lifetime = m_lifetime;
+  luciole::runJob<std::optional<luciole::PreparedProgram>>(
+      token,
+      [location = request.targets.front().location, token] { return luciole::prepareApplication(location, token); },
+      [this, lifetime, request, token, openDocument = std::move(openDocument)](auto result) {
+        if (lifetime.expired()) {
+          return;
+        }
+        --m_pending;
+        if (token.cancelled() || !current(request)) {
+          return;
+        }
+        if (!result) {
+          m_page.actionError(result.error().message);
+        } else if (*result) {
+          launch(request, std::move(**result), false, false);
+        } else {
+          openDocument();
+        }
+      }
+  );
+}
+
 void ProgramController::run(const luciole::ActionRequest& request, bool terminal) {
   if (!current(request) || request.targets.size() != 1 || busy()) {
     return;
@@ -165,7 +195,7 @@ void ProgramController::showScripts(
   std::vector<ContextMenuControlEntry> entries;
   entries.reserve(programs->size() + 4);
   for (std::size_t index = 0; index < programs->size(); ++index) {
-    entries.push_back({.id = static_cast<int>(index), .label = (*programs)[index].name});
+    entries.push_back({.id = static_cast<int>(index), .label = (*programs)[index].name, .glyph = "script"});
   }
   if (loading || listing.error || programs->empty()) {
     entries.push_back(
@@ -179,7 +209,7 @@ void ProgramController::showScripts(
     entries.push_back({.label = "Script list limit reached", .enabled = false});
   }
   entries.push_back({.label = "", .separator = true});
-  entries.push_back({.id = -1, .label = "Open Scripts Folder"});
+  entries.push_back({.id = -1, .label = "Open Scripts Folder", .glyph = "folder-open"});
   m_submenus.show(
       std::move(entries),
       [this, request, programs](int id) {

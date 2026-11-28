@@ -1,5 +1,6 @@
 #include "app/library_setup.h"
 
+#include "config/keybinds.h"
 #include "core/application_identity.h"
 #include "core/files/resource_paths.h"
 #include "core/ui_strings.h"
@@ -9,6 +10,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <string_view>
 #include <system_error>
 
 namespace luciole {
@@ -44,9 +46,12 @@ namespace luciole {
       }
     }
     paths::setAssetRoots({.application = assets, .library = assets});
-    setUiStrings({.keyName = {}, .selectPlaceholder = [] { return std::string("Select…"); }});
+    setUiStrings({
+        .keyName = [](std::string_view name) -> std::string { return std::string(keybindKeyNameLabel(name)); },
+        .selectPlaceholder = [] { return std::string("Select…"); },
+    });
     installPixbufImageDecoder();
     // PaletteWatcher applies colors.toml once the main loop owner exists.
-    setPalette(defaultPalette());
+    setPalette(defaultPalette(ColorScheme::Dark));
   }
 } // namespace luciole

@@ -9,7 +9,6 @@
 #include <fcntl.h>
 #include <functional>
 #include <glib.h>
-#include <map>
 #include <set>
 #include <unistd.h>
 
@@ -17,16 +16,55 @@ namespace {
   using namespace luciole;
   using namespace luciole::archive_work;
   namespace fs = std::filesystem;
-  int addFilter(struct archive* writer, ArchiveCompression compression) {
+  // libarchive compression-level value; zstd uses its own 1 to 22 scale, the other encoders 1 to 9.
+  const char* compressionLevel(ArchiveCompressionLevel level, bool zstd = false) {
+    switch (level) {
+    case ArchiveCompressionLevel::Fast:
+      return "1";
+    case ArchiveCompressionLevel::Balanced:
+      return zstd ? "3" : "6";
+    case ArchiveCompressionLevel::Maximum:
+      return zstd ? "19" : "9";
+    }
+    return zstd ? "3" : "6";
+  }
+  int addFilter(struct archive* writer, ArchiveCompression compression, ArchiveCompressionLevel level) {
     switch (compression) {
     case ArchiveCompression::None:
       return archive_write_add_filter_none(writer);
-    case ArchiveCompression::Gzip:
-      return archive_write_add_filter_gzip(writer);
-    case ArchiveCompression::Bzip2:
-      return archive_write_add_filter_bzip2(writer);
-    case ArchiveCompression::Zstd:
-      return archive_write_add_filter_zstd(writer);
+    case ArchiveCompression::Gzip: {
+      const auto status = archive_write_add_filter_gzip(writer);
+      if (status != ARCHIVE_OK) {
+        return status;
+      }
+      return archive_write_set_filter_option(writer, "gzip", "compression-level", compressionLevel(level));
+    }
+    case ArchiveCompression::Bzip2: {
+      const auto status = archive_write_add_filter_bzip2(writer);
+      if (status != ARCHIVE_OK) {
+        return status;
+      }
+      return archive_write_set_filter_option(writer, "bzip2", "compression-level", compressionLevel(level));
+    }
+    case ArchiveCompression::Zstd: {
+      const auto status = archive_write_add_filter_zstd(writer);
+      if (status != ARCHIVE_OK) {
+        return status;
+      }
+      const auto opt =
+          archive_write_set_filter_option(writer, "zstd", "compression-level", compressionLevel(level, true));
+      if (opt != ARCHIVE_OK) {
+        return opt;
+      }
+      // Fixed worker count, independent of the machine. libarchive before 3.6 rejects the option; stay single-threaded.
+      if (const auto threads = archive_write_set_filter_option(writer, "zstd", "threads", "4"); threads != ARCHIVE_OK) {
+        if (threads == ARCHIVE_FATAL) {
+          return threads;
+        }
+        archive_clear_error(writer);
+      }
+      return ARCHIVE_OK;
+    }
     case ArchiveCompression::Xz: {
       // Never register libarchive's external xz helper fallback. Fix encoder
       // memory use independently of machine core count or user environment.
@@ -37,15 +75,19 @@ namespace {
       if (status != ARCHIVE_OK) {
         return status;
       }
-      const auto level = archive_write_set_filter_option(writer, "xz", "compression-level", "6");
-      return level == ARCHIVE_OK ? archive_write_set_filter_option(writer, "xz", "threads", "1") : level;
+      const auto opt = archive_write_set_filter_option(writer, "xz", "compression-level", compressionLevel(level));
+      return opt == ARCHIVE_OK ? archive_write_set_filter_option(writer, "xz", "threads", "1") : opt;
     }
     }
     return ARCHIVE_FATAL;
   }
-  int setFormat(struct archive* writer, ArchiveFormat format) {
+  int setFormat(struct archive* writer, ArchiveFormat format, ArchiveCompressionLevel level) {
     if (format == ArchiveFormat::Zip) {
-      return archive_write_set_format_zip(writer);
+      const auto status = archive_write_set_format_zip(writer);
+      if (status != ARCHIVE_OK) {
+        return status;
+      }
+      return archive_write_set_format_option(writer, "zip", "compression-level", compressionLevel(level));
     }
     if (format != ArchiveFormat::SevenZip) {
       return archive_write_set_format_pax_restricted(writer);
@@ -58,7 +100,7 @@ namespace {
       status = archive_write_set_format_option(writer, "7zip", "compression", "lzma2");
     }
     if (status == ARCHIVE_OK) {
-      status = archive_write_set_format_option(writer, "7zip", "compression-level", "6");
+      status = archive_write_set_format_option(writer, "7zip", "compression-level", compressionLevel(level));
     }
     if (status == ARCHIVE_OK) {
       status = archive_write_set_format_option(writer, "7zip", "threads", "1");
@@ -95,17 +137,21 @@ namespace {
     Fd output;
     std::uint64_t bytes = 0;
     std::size_t metadataBytes = 0;
-    std::map<std::string, std::string> links;
+    // One buffer per job, rather than a large stack frame for every nested folder.
+    std::array<char, 65536> buffer{};
     std::unique_ptr<struct archive, decltype(&archive_write_free)> value{archive_write_new(), &archive_write_free};
-    Writer(const std::string& filename, const ArchiveFormatInfo& format, Work& request, const Passwords& passwords)
+    Writer(
+        const std::string& filename, const ArchiveFormatInfo& format, ArchiveCompressionLevel level, Work& request,
+        const Passwords& passwords
+    )
         : work(request),
           output(opened(::open(filename.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600))) {
-      requireArchive(setFormat(value.get(), format.format), value.get(), work);
+      requireArchive(setFormat(value.get(), format.format, level), value.get(), work);
       if (format.format == ArchiveFormat::Zip && !passwords.values.empty()) {
         requireArchive(archive_write_set_options(value.get(), "zip:encryption=aes256"), value.get(), work);
         requireArchive(archive_write_set_passphrase(value.get(), passwords.values.back().c_str()), value.get(), work);
       }
-      requireArchive(addFilter(value.get(), format.compression), value.get(), work);
+      requireArchive(addFilter(value.get(), format.compression, level), value.get(), work);
       requireArchive(archive_write_set_bytes_per_block(value.get(), 0), value.get(), work);
       requireArchive(
           archive_write_open(
@@ -153,10 +199,10 @@ namespace {
       throwFileError(FileErrorKind::Unsupported, "Archive paths are duplicated or too deep.");
     }
     (void)safePath(path, work);
-    writer.metadataBytes += path.size();
-    if (writer.metadataBytes > work.limits.maxMetadataBytes) {
+    if (path.size() > work.limits.maxMetadataBytes - writer.metadataBytes) {
       throwFileError(FileErrorKind::Unsupported, "Archive source names exceed the metadata limit.");
     }
+    writer.metadataBytes += path.size();
     const auto before = statAt(parent, name);
     const std::unique_ptr<struct archive_entry, decltype(&archive_entry_free)> entry(
         archive_entry_new(), &archive_entry_free
@@ -193,7 +239,7 @@ namespace {
       if (stamp(statFd(input.get())) != stamp(before)) {
         throwFileError(FileErrorKind::Changed, "An archive source changed.");
       }
-      std::array<char, 65536> buffer{};
+      auto& buffer = writer.buffer;
       auto remaining = static_cast<std::uint64_t>(before.st_size);
       while (remaining) {
         work.check();
@@ -220,18 +266,18 @@ namespace {
         throwFileError(FileErrorKind::Changed, "An archive source changed while reading.");
       }
     } else if (S_ISLNK(before.st_mode)) {
-      std::array<char, 4097> target{};
-      const auto size = ::readlinkat(parent, name.c_str(), target.data(), target.size());
-      if (size < 0 || size >= static_cast<ssize_t>(target.size())) {
+      auto& target = writer.buffer;
+      constexpr std::size_t maximum = 4097;
+      const auto size = ::readlinkat(parent, name.c_str(), target.data(), maximum);
+      if (size < 0 || size >= static_cast<ssize_t>(maximum)) {
         throwFileError(FileErrorKind::Other, "Could not read archive source link.");
       }
       const std::string link(target.data(), static_cast<std::size_t>(size));
-      (void)linkTarget(path, link, work);
-      writer.metadataBytes += link.size();
-      if (writer.metadataBytes > work.limits.maxMetadataBytes) {
+      // Creation stores the link itself. Only reading/extraction resolves and validates its target.
+      if (link.size() > work.limits.maxMetadataBytes - writer.metadataBytes) {
         throwFileError(FileErrorKind::Unsupported, "Archive link names exceed the metadata limit.");
       }
-      writer.links.emplace(path, link);
+      writer.metadataBytes += link.size();
       archive_entry_set_filetype(entry.get(), AE_IFLNK);
       archive_entry_set_size(entry.get(), 0);
       archive_entry_set_symlink(entry.get(), link.c_str());
@@ -256,6 +302,8 @@ bool luciole::archiveEncryptionAvailable() {
   }();
   return available;
 }
+
+bool luciole::archiveCompressionLevelAvailable(ArchiveFormat format) { return format != ArchiveFormat::Tar; }
 
 std::optional<std::string> luciole::archivePasswordProblem(std::string_view password, ArchiveFormat format) {
   if (password.size() > 1024 || password.contains('\0')) {
@@ -286,8 +334,8 @@ std::span<const luciole::ArchiveFormatInfo> luciole::archiveFormats() {
       const std::unique_ptr<struct archive, decltype(&archive_write_free)> writer(
           archive_write_new(), &archive_write_free
       );
-      const auto format = setFormat(writer.get(), item.format);
-      const auto filter = addFilter(writer.get(), item.compression);
+      const auto format = setFormat(writer.get(), item.format, ArchiveCompressionLevel::Balanced);
+      const auto filter = addFilter(writer.get(), item.compression, ArchiveCompressionLevel::Balanced);
       if (format == ARCHIVE_OK && filter == ARCHIVE_OK) {
         result.push_back(item);
       }
@@ -297,8 +345,9 @@ std::span<const luciole::ArchiveFormatInfo> luciole::archiveFormats() {
   return formats;
 }
 luciole::archive_work::Prepared luciole::archive_work::compress(
-    const std::vector<Location>& sources, const Location& destination, ArchiveFormat format, ArchiveLimits limits,
-    const CancelToken& cancel, Progress& progress, const Passwords& passwords
+    const std::vector<Location>& sources, const Location& destination, ArchiveFormat format,
+    ArchiveCompressionLevel level, ArchiveLimits limits, const CancelToken& cancel, Progress& progress,
+    const Passwords& passwords
 ) {
   const ArchiveLocale locale;
   auto work = workFor(limits, cancel, progress);
@@ -314,7 +363,7 @@ luciole::archive_work::Prepared luciole::archive_work::compress(
   (void)parent;
   Stage stage;
   const auto output = fs::path(stage.path) / name;
-  Writer writer(output.native(), *descriptor, work, passwords);
+  Writer writer(output.native(), *descriptor, level, work, passwords);
   std::set<std::string> names;
   for (const auto& source : sources) {
     if (source == destination) {
@@ -324,7 +373,6 @@ luciole::archive_work::Prepared luciole::archive_work::compress(
     const auto inputParent = opened(::open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     compressItem(inputParent.get(), path.filename().native(), path.filename().native(), writer, names, 0);
   }
-  validateLinks(writer.links, work);
   requireArchive(archive_write_close(writer.value.get()), writer.value.get(), work);
   if (::fsync(writer.output.get()) != 0) {
     systemError("Could not synchronize the archive");

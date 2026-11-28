@@ -81,8 +81,11 @@ namespace {
       activity.progress = std::clamp(static_cast<float>(done) / static_cast<float>(total), 0.0F, 1.0F);
     }
   }
-  void transferResults(JobActivity& activity, const std::vector<luciole::TransferResult>& results, bool details) {
-    constexpr std::array names{"Moved", "Copied", "Skipped", "Failed", "Cancelled", "Partial", "Linked"};
+  void transferResults(
+      JobActivity& activity, const std::vector<luciole::TransferResult>& results, bool details,
+      std::string_view completedLabel = {}
+  ) {
+    constexpr std::array names{"Moved", "Copied", "Skipped", "Failed", "Cancelled", "Partial", "Linked", "Deleted"};
     Counts counts;
     Report report;
     for (const auto& result : results) {
@@ -90,6 +93,7 @@ namespace {
       case luciole::TransferOutcome::Moved:
       case luciole::TransferOutcome::Copied:
       case luciole::TransferOutcome::Linked:
+      case luciole::TransferOutcome::Deleted:
         ++counts.done;
         break;
       case luciole::TransferOutcome::Skipped:
@@ -111,7 +115,10 @@ namespace {
             report.rows = 2049;
             return;
           }
-          report.add(itemName(item.source), names.at(static_cast<std::size_t>(item.outcome)), item.error);
+          const auto label = item.outcome == luciole::TransferOutcome::Moved && !completedLabel.empty()
+              ? completedLabel
+              : std::string_view(names.at(static_cast<std::size_t>(item.outcome)));
+          report.add(itemName(item.source), std::string(label), item.error);
           for (const auto& child : item.children) {
             self(self, child, depth + 1);
           }
@@ -156,6 +163,11 @@ namespace {
       activity.title = (job.historyReplay() == HistoryReplay::Undo ? "Undo: " : "Redo: ") + activity.title;
     }
     if (job.running()) {
+      if (service.flushPhase() != luciole::TransferFlush::None) {
+        activity.state = ActivityState::Working;
+        activity.summary = "Writing to device…";
+        return;
+      }
       activity.state = service.bytes() || service.completed() ? ActivityState::Working : ActivityState::Preparing;
       activity.summary = std::format(
           "{} transferred · {} of {} source items", sizeText(service.bytes()), service.completed(), service.total()
@@ -170,7 +182,7 @@ namespace {
   }
   void archive(const OperationJob& job, JobActivity& activity, bool details) {
     const auto& service = job.service<luciole::ArchiveService>();
-    activity.title = "Archive operation";
+    activity.title = service.archiveCount() ? "Extract archives" : "Archive operation";
     if (job.running()) {
       switch (service.phase()) {
       case luciole::ArchivePhase::Reading:
@@ -183,7 +195,8 @@ namespace {
         activity.summary = "Extracting…";
         break;
       case luciole::ArchivePhase::Transferring:
-        activity.summary = "Publishing output…";
+        activity.summary =
+            service.flushPhase() == luciole::TransferFlush::None ? "Publishing output…" : "Writing to device…";
         break;
       case luciole::ArchivePhase::Cleaning:
         activity.summary = "Cleaning up…";
@@ -197,9 +210,17 @@ namespace {
         break;
       }
       activity.summary += std::format(" · {} entries · {} processed", service.items(), sizeText(service.bytes()));
+      if (service.archiveCount()) {
+        activity.summary = std::format(
+            "{} of {} archives · {}{}", service.completedArchives(), service.archiveCount(),
+            service.currentArchive() ? itemName(*service.currentArchive()) + " · " : "", activity.summary
+        );
+        activity.progress =
+            static_cast<float>(service.completedArchives()) / static_cast<float>(service.archiveCount());
+      }
       activity.state = activity.canReview ? ActivityState::Waiting : ActivityState::Working;
     } else if (!service.results().empty()) {
-      transferResults(activity, service.results(), details);
+      transferResults(activity, service.results(), details, service.archiveCount() ? "Extracted" : "");
     } else {
       simple(activity, false, false, !service.error(), false, service.error(), details);
     }
@@ -239,6 +260,7 @@ namespace {
       activity.title = snapshot.kind == luciole::CreateKind::Folder ? "Create folder"
           : snapshot.kind == luciole::CreateKind::EmptyFile         ? "Create file"
           : snapshot.kind == luciole::CreateKind::Document          ? "Create document"
+          : snapshot.kind == luciole::CreateKind::Image             ? "Save image"
                                                                     : "Create link";
       if (job.historyReplay() != HistoryReplay::None) {
         activity.title = (job.historyReplay() == HistoryReplay::Undo ? "Undo: " : "Redo: ") + activity.title;

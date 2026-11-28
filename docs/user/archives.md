@@ -1,0 +1,56 @@
+# Archives
+
+Create, browse and extract archives without leaving Luciole.
+
+## Create an archive
+
+Select native files or folders and choose **Compress**. Luciole creates ZIP, TAR and 7z archives. Compressed TAR variants (gzip, bzip2, XZ, Zstandard) depend on the installed archive library. When creating compressed archives, you can choose between Fast, Balanced and Maximum compression presets; uncompressed TAR skips this choice.
+
+Symbolic links are stored as links with their original target text, not their contents. Absolute, outside-folder, missing and cyclic targets can be archived this way.
+
+> [!NOTE]
+> Luciole refuses to browse or extract an archive that contains escaping or cyclic links, even one it created itself.
+
+## Browse an archive
+
+Double-click, press `Enter` or choose **Open** on a supported local archive, or choose **Browse Archive**. The read-only archive page shows:
+
+- the name, format, compression, size and a contents summary
+- breadcrumbs for folders inside the archive
+- members with sortable **Name**, **Type**, **Size** and **Modified** columns
+
+Open a supported archive member to browse its contents inside Luciole. The breadcrumbs show the archive chain. `Alt+Left` returns to the outer archive with its folder, selection and scroll position restored; Up or `Backspace` at an archive's root also returns to its parent archive.
+
+Other members open in their associated application. Large members and nested archives stream into private temporary storage. Luciole checks available space when the output size is known and reports write failures if space runs out. There is no fixed member-size or member-count quota. Closing the archive view keeps externally opened files available. Temporary files can remain while the tab is available to reopen and are removed when Luciole exits. If another file operation is still finishing, Luciole says so instead of opening.
+
+## Extract
+
+Select one or more supported native archives and choose **Extract Here** or **Extract To**. **Extract Here** creates a separate folder beside each archive. For one archive, **Extract To** chooses its new output-folder path. For multiple archives, it chooses an existing parent folder and creates a separate output folder for each archive inside it. Matching archive names get numbered folders, such as `photos` and `photos (1)`.
+
+A batch runs in selection order and appears as one job in **File Operations**, with progress and a result for each archive. Passwords are requested separately when needed. If one archive fails, the remaining archives are still attempted. Cancel stops the current archive and the remaining queue; completed extractions stay in place.
+
+The **Extract…** and **Extract Here** buttons on an archive page act on its selected members, or on the whole archive when nothing is selected. Existing output folders use the normal conflict dialog, see [file operations](file-operations.md#resolve-name-conflicts).
+
+You can also drop one archive on a folder and choose **Extract Here** from the menu.
+
+For a nested archive, the default extraction destination is beside the original outer archive. **Extract Here** uses that folder too.
+
+Before extracting, Luciole checks that temporary storage and the destination have enough space. This is an estimate, so write errors are still reported. Archives that are unsafe or unsupported are refused with a message.
+
+Temporary storage follows `TMPDIR`, including private per-user folders configured through pam_tmpdir. Ancestors above the temporary and destination folders can allow search access while hiding directory listings.
+
+## Supported inputs
+
+| Input | Notes |
+|---|---|
+| ZIP, TAR, 7z, RAR | Depends on the archive capabilities available on your system |
+| Encrypted 7z | Needs a system 7-Zip executable |
+| Encrypted RAR | Not supported |
+| Split ZIP `name.zip.001`, `.002`, ... | Select `.001`, with all contiguous parts beside it |
+| Spanned `.z01` sets | Not supported; split-archive creation is not supported either |
+| `dump.sql.gz` (`.gz`, `.bz2`, `.xz`, `.zst` without `.tar`) | Browses and extracts as one file without the suffix; size is unknown until extracted |
+
+Luciole asks for a password when one is needed and never stores it.
+
+> [!TIP]
+> Right-click an archive and choose **Open With** to open it in another installed application. Luciole has no preferred external archiver.

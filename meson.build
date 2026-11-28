@@ -47,6 +47,7 @@ if not cpp.has_header('stb/stb_image_resize2.h')
   error('system stb/stb_image_resize2.h is required')
 endif
 tomlplusplus = dependency('tomlplusplus', version: '>=3.4')
+xkbcommon = dependency('xkbcommon')
 
 if cpp.get_define('_LIBCPP_VERSION', prefix: '#include <version>') != ''
   add_project_arguments('-fexperimental-library', language: 'cpp')
@@ -73,7 +74,6 @@ subdir('lib')
 
 build_config = configuration_data()
 build_config.set_quoted('LUCIOLE_VERSION', meson.project_version())
-build_config.set_quoted('LUCIOLE_BUILD_REVISION', get_option('build_revision'))
 build_config.set_quoted('LUCIOLE_BUILD_TYPE', get_option('buildtype'))
 build_config.set_quoted('LUCIOLE_COMPILER', cpp.get_id() + ' ' + cpp.version())
 build_config.set_quoted('LUCIOLE_INSTALL_ASSETSDIR', get_option('prefix') / get_option('datadir') / 'luciole/assets')
@@ -82,6 +82,23 @@ build_info = configure_file(
   output: 'luciole_build_info.h',
   configuration: build_config,
 )
+# An explicit packager revision wins; otherwise git describes the checkout at build time.
+# Only cli.cpp and about_controller.cpp include this header, so a new commit rebuilds just them.
+git = find_program('git', required: false)
+if get_option('build_revision') == 'unknown' and git.found()
+  build_revision = vcs_tag(
+    input: 'src/app/build_revision.h.in',
+    output: 'luciole_build_revision.h',
+    command: [git, 'describe', '--tags', '--always', '--dirty=-dirty', '--abbrev=12'],
+    fallback: 'unknown',
+  )
+else
+  build_revision = configure_file(
+    input: 'src/app/build_revision.h.in',
+    output: 'luciole_build_revision.h',
+    configuration: {'VCS_TAG': get_option('build_revision')},
+  )
+endif
 fs = import('fs')
 completion_config = configuration_data()
 completion_config.set('BASH_COMPLETIONS', fs.read('assets/completions/luciole.bash'))
@@ -122,6 +139,7 @@ fs_lib = static_library('luciole-fs',
     'src/fs/atomic_file.cpp',
     'src/fs/background_job.cpp',
     'src/fs/cancel_token.cpp',
+    'src/fs/custom_icons.cpp',
     'src/fs/directory_entries.cpp',
     'src/fs/directory_session.cpp',
     'src/fs/directory_watch.cpp',
@@ -133,15 +151,20 @@ fs_lib = static_library('luciole-fs',
     'src/fs/file_metadata.cpp',
     'src/fs/file_query.cpp',
     'src/fs/filename.cpp',
+    'src/fs/folder_icon.cpp',
     'src/fs/folder_totals.cpp',
     'src/fs/folder_totals_walk.cpp',
     'src/fs/gio_interop.cpp',
     'src/fs/heap_trim.cpp',
     'src/fs/interned_text.cpp',
+    'src/fs/link_target.cpp',
     'src/fs/location.cpp',
     'src/fs/location_mount.cpp',
     'src/fs/mount_interaction.cpp',
     'src/fs/native_listing.cpp',
+    'src/fs/system_mounts.cpp',
+    'src/fs/systemd_mounts.cpp',
+    'src/fs/system_mount_monitor.cpp',
     'src/fs/network_listing.cpp',
     'src/fs/ws_discovery.cpp',
     'src/fs/ws_discovery_metadata.cpp',
@@ -154,13 +177,15 @@ fs_lib = static_library('luciole-fs',
     'src/fs/xdg_dirs.cpp',
   ),
   include_directories: src_inc,
-  dependencies: [gio, libarchive, liblzma, curl, xml],
+  dependencies: [gio, gio_unix, libarchive, liblzma, curl, xml],
 )
-fs_dep = declare_dependency(link_with: fs_lib, include_directories: src_inc, dependencies: [gio, libarchive, liblzma, curl, xml])
+fs_dep = declare_dependency(link_with: fs_lib, include_directories: src_inc, dependencies: [gio, gio_unix, libarchive, liblzma, curl, xml])
 
 config_lib = static_library('luciole-config',
   files(
     'src/config/diagnostic.cpp',
+    'src/config/folder_view_store.cpp',
+    'src/config/keybinds.cpp',
     'src/config/settings.cpp',
     'src/config/shared_bookmarks.cpp',
     'src/config/state_store.cpp',
@@ -168,10 +193,10 @@ config_lib = static_library('luciole-config',
     'src/config/view_preference_writer.cpp',
   ),
   include_directories: src_inc,
-  dependencies: [model_dep, fs_dep, tomlplusplus],
+  dependencies: [model_dep, fs_dep, tomlplusplus, xkbcommon],
 )
 config_dep = declare_dependency(link_with: config_lib, include_directories: src_inc,
-  dependencies: [model_dep, fs_dep],
+  dependencies: [model_dep, fs_dep, xkbcommon],
 )
 
 browser_lib = static_library('luciole-browser',
@@ -183,6 +208,7 @@ browser_lib = static_library('luciole-browser',
     'src/browser/directory_model.cpp',
     'src/browser/directory_tree.cpp',
     'src/browser/entry_details.cpp',
+    'src/browser/folder_views.cpp',
     'src/browser/selection_details.cpp',
     'src/browser/job_routing.cpp',
     'src/browser/location_presentation.cpp',
@@ -209,6 +235,7 @@ operations_lib = static_library('luciole-operations',
     'src/operations/archive_sevenzip.cpp',
     'src/operations/archive_xz_input.cpp',
     'src/operations/archive_service.cpp',
+    'src/operations/archive_batch.cpp',
     'src/operations/archive_reader.cpp',
     'src/operations/archive_support.cpp',
     'src/operations/archive_writer.cpp',
@@ -234,11 +261,15 @@ operations_lib = static_library('luciole-operations',
     'src/operations/restore_service.cpp',
     'src/operations/template_catalog.cpp',
     'src/operations/transfer_copy.cpp',
+    'src/operations/transfer_pacing.cpp',
     'src/operations/transfer_service.cpp',
+    'src/operations/operation_history.cpp',
     'src/operations/provider_transfer.cpp',
+    'src/operations/provider_item.cpp',
     'src/operations/provider_copy_proof.cpp',
     'src/operations/provider_copy_receipt.cpp',
     'src/operations/transfer_staging.cpp',
+    'src/operations/transfer_writeback.cpp',
     'src/operations/trash_item.cpp',
     'src/operations/trash_service.cpp',
   ),
@@ -337,6 +368,7 @@ platform_dep = declare_dependency(link_with: platform_lib, include_directories: 
 ui_lib = static_library('luciole-ui',
   files(
     'src/ui/browser/action_shortcuts.cpp',
+    'src/ui/browser/drive_glyph.cpp',
     'src/ui/browser/file_icon.cpp',
     'src/ui/browser/file_tooltip.cpp',
     'src/ui/browser/file_view.cpp',
@@ -352,6 +384,7 @@ ui_lib = static_library('luciole-ui',
     'src/ui/controls/file_metadata_view.cpp',
     'src/ui/controls/folder_totals_view.cpp',
     'src/ui/controls/glyph_picker.cpp',
+    'src/ui/controls/icon_picker.cpp',
     'src/ui/controls/miller_view.cpp',
     'src/ui/controls/permission_editor.cpp',
     'src/ui/controls/permission_results_view.cpp',
@@ -404,6 +437,8 @@ app = executable('luciole',
     'src/app/page/program_controller.cpp',
     'src/app/page/drag_drop_controller.cpp',
     'src/app/page/file_keyboard_controller.cpp',
+    'src/app/page/folder_icon_controller.cpp',
+    'src/app/page/folder_view_controller.cpp',
     'src/app/page/location_bar_controller.cpp',
     'src/app/page/menu_controller.cpp',
     'src/app/page/mount_controller.cpp',
@@ -413,6 +448,7 @@ app = executable('luciole',
     'src/app/page/settings_controller.cpp',
     'src/app/page/shortcuts_controller.cpp',
     'src/app/page/sidebar_controller.cpp',
+    'src/app/page/sidebar_drawer.cpp',
     'src/app/page/status_bar_controller.cpp',
     'src/app/page/submenu_controller.cpp',
     'src/app/page/transfer_controller.cpp',
@@ -424,6 +460,7 @@ app = executable('luciole',
     'src/main.cpp',
   ),
   build_info,
+  build_revision,
   completions,
   app_icon,
   include_directories: include_directories('src', '.'),
@@ -460,7 +497,6 @@ endif
 
 install_data('LICENSE', install_dir: get_option('datadir') / 'licenses/luciole')
 install_subdir(noctalia_ui_assets_dir / 'fonts', install_dir: get_option('datadir') / 'luciole/assets')
-install_data('assets/noctalia/colors.toml', install_dir: get_option('datadir') / 'luciole/templates')
 install_data('assets/completions/luciole.bash',
   install_dir: get_option('datadir') / 'bash-completion/completions',
   rename: 'luciole',
@@ -468,4 +504,5 @@ install_data('assets/completions/luciole.bash',
 install_data('assets/completions/_luciole', install_dir: get_option('datadir') / 'zsh/site-functions')
 install_data('assets/completions/luciole.fish', install_dir: get_option('datadir') / 'fish/vendor_completions.d')
 install_data('assets/desktop/dev.noctalia.luciole.desktop', install_dir: get_option('datadir') / 'applications')
+install_data('assets/desktop/dev.noctalia.luciole-chooser.desktop', install_dir: get_option('datadir') / 'applications')
 install_data('assets/icons/dev.noctalia.luciole.svg', install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')

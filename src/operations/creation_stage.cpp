@@ -8,8 +8,6 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <glib.h>
-#include <linux/fs.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 #include <utility>
 
@@ -80,8 +78,7 @@ void luciole::CreationStage::requireItem() const {
 
 void luciole::CreationStage::publish(const std::string& name, int parent) {
   requireItem();
-  if (::syscall(SYS_renameat2, fd(), "item", parent >= 0 ? parent : m_parent.get(), name.c_str(), RENAME_NOREPLACE)
-      != 0) {
+  if (renameNoReplace(fd(), "item", parent >= 0 ? parent : m_parent.get(), name.c_str()) != 0) {
     throwErrno(errno);
   }
 }
@@ -91,6 +88,7 @@ void luciole::CreationStage::removeItem() {
   if (::unlinkat(fd(), "item", S_ISDIR(statFd(item()).st_mode) ? AT_REMOVEDIR : 0) != 0) {
     throwErrno(errno);
   }
+  m_item = Fd(); // On NFS an open pin keeps the removed item as `.nfsXXXX`, which would block clear().
 }
 
 void luciole::CreationStage::exchange(const std::string& name, int parent, int visibleItem) {
@@ -100,7 +98,7 @@ void luciole::CreationStage::exchange(const std::string& name, int parent, int v
       || !sameIdentity(current, statFd(visibleItem))) {
     throwFileError(FileErrorKind::Changed, "The item to exchange changed.");
   }
-  if (::syscall(SYS_renameat2, fd(), "item", parent, name.c_str(), RENAME_EXCHANGE) != 0) {
+  if (renameExchange(fd(), "item", parent, name.c_str()) != 0) {
     throwErrno(errno);
   }
 }
@@ -115,6 +113,9 @@ bool luciole::CreationStage::clear() {
       } else if (errno != ENOENT) {
         return false;
       }
+    }
+    if (struct stat current{}; ::fstatat(fd(), "item", &current, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT) {
+      m_item = Fd(); // The item left through another path; drop its pin so NFS can release it.
     }
     return ::unlinkat(m_parent.get(), m_name.c_str(), AT_REMOVEDIR) == 0;
   } catch (const FileErrorException&) {
@@ -131,6 +132,25 @@ std::string luciole::CreationStage::recoveryPath() const {
   return !m_originalPath.empty() ? m_originalPath + "/item"
                                  : "/proc/" + std::to_string(::getpid()) + "/fd/" + std::to_string(fd()) + "/item";
 }
+
+namespace {
+  void writeAll(int output, const char* data, std::size_t size, const luciole::CancelToken& token) {
+    std::size_t written = 0;
+    while (written < size) {
+      if (token.cancelled()) {
+        luciole::throwFileError(luciole::FileErrorKind::Cancelled, "Creation cancelled.");
+      }
+      const auto amount = ::write(output, data + written, size - written);
+      if (amount < 0 && errno == EINTR) {
+        continue;
+      }
+      if (amount <= 0) {
+        luciole::throwErrno(amount < 0 ? errno : EIO);
+      }
+      written += static_cast<std::size_t>(amount);
+    }
+  }
+} // namespace
 
 void luciole::copyCreationData(int source, int output, std::uint64_t size, const CancelToken& token) {
   std::array<char, 65536> buffer{};
@@ -151,20 +171,11 @@ void luciole::copyCreationData(int source, int output, std::uint64_t size, const
     if (count < 0) {
       throwErrno(errno);
     }
-    std::size_t written = 0;
-    while (written < static_cast<std::size_t>(count)) {
-      if (token.cancelled()) {
-        throwFileError(FileErrorKind::Cancelled, "Creation cancelled.");
-      }
-      const auto amount = ::write(output, buffer.data() + written, static_cast<std::size_t>(count) - written);
-      if (amount < 0 && errno == EINTR) {
-        continue;
-      }
-      if (amount <= 0) {
-        throwErrno(amount < 0 ? errno : EIO);
-      }
-      written += static_cast<std::size_t>(amount);
-    }
+    writeAll(output, buffer.data(), static_cast<std::size_t>(count), token);
     offset += static_cast<std::uint64_t>(count);
   }
+}
+
+void luciole::writeCreationData(std::string_view data, int output, const CancelToken& token) {
+  writeAll(output, data.data(), data.size(), token);
 }

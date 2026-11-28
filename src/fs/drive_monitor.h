@@ -1,15 +1,19 @@
 #pragma once
 
+#include "fs/file_error.h"
 #include "fs/location.h"
 
 #include <cstdint>
+#include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace luciole {
+  class LocationMount;
   struct DriveUsage {
     std::uint64_t used = 0;
     std::uint64_t size = 0;
@@ -34,6 +38,9 @@ namespace luciole {
     std::vector<DriveBlocker> blockers;
   };
 
+  // Sidebar grouping for a volume or mount.
+  enum class DriveKind : std::uint8_t { Local, Removable, Network };
+
   // The root filesystem ("/" as File System), then each mountable volume or mount reported by GIO's volume
   // monitor (removable media, extra partitions, network mounts), as Nautilus lists them under "Other Locations".
   struct Drive {
@@ -47,7 +54,30 @@ namespace luciole {
     DriveRemoval removal = DriveRemoval::None;
     // Filesystem usage of the mounted root; null until queried, when unmounted, or when the size is unknown.
     std::optional<DriveUsage> usage;
+    // A system-owned automount can be opened while its filesystem is idle. This is not a mounted root.
+    std::optional<Location> activation = std::nullopt;
+    // The GIO icon name, without "-symbolic", when it names no standard device kind. A udev rule can set it
+    // through ID_MEDIA_PLAYER_ICON_NAME; the UI shows the glyph of that name, if any, in place of `glyph`.
+    std::string iconName;
+    DriveKind kind = DriveKind::Local;
+    bool operator==(const Drive&) const = default;
   };
+
+  struct DriveClassification {
+    std::string_view volumeClass;
+    std::string_view uriScheme;
+    std::string_view filesystemType;
+    std::string_view deviceSource;
+    bool hasDevice = false;
+    bool removable = false;
+  };
+
+  // Classifies a volume or mount into Drives, Removable, or Remote.
+  DriveKind classifyDrive(const DriveClassification& input);
+
+  // The glyph for a freedesktop device icon name such as "phone" or "camera-photo", tried with trailing
+  // "-part"s removed so "phone-samsung-galaxy-s" maps as "phone". Empty for any other name.
+  std::string_view deviceGlyph(std::string_view iconName);
 
   // Main-context view of GIO's volume monitor. Callbacks run on the main context and must not throw.
   class DriveMonitor {
@@ -61,7 +91,7 @@ namespace luciole {
     // monitor services, so the application calls it after its first frame. Idempotent.
     void start();
 
-    // The root filesystem, then mounted drives, then unmounted ones.
+    // Local drives, removable devices, then network shares; mounted entries lead each group and "/" stays first.
     const std::vector<Drive>& drives() const;
     const Drive* find(const std::string& key) const;
     void setChangedCallback(std::function<void()> callback);
@@ -70,7 +100,8 @@ namespace luciole {
     // Runs on the main context when a drive's usage changes. Must not throw.
     void setUsageChangedCallback(std::function<void()> callback);
     // Mounts the drive if needed; done receives the root, or an error message.
-    void mount(const std::string& key, std::function<void(std::optional<Location>, std::string)> done);
+    void
+    mount(const std::string& key, LocationMount& request, std::function<void(std::expected<Location, FileError>)> done);
     // Removes the drive as its `removal` says, without forcing: when files on it are open, nothing is unmounted
     // and the result lists the processes GIO found.
     void remove(const std::string& key, std::function<void(DriveRemoveResult)> done);

@@ -7,26 +7,38 @@
 #include "ui/controls/segmented.h"
 #include "ui/dialogs/dialog_chrome.h"
 
+#include <format>
 #include <utility>
 
 ArchiveDialog::ArchiveDialog(
     bool compress, std::string name, std::string destination,
-    std::function<std::string(const std::string&, const std::string&, luciole::ArchiveFormat, const std::string&)>
+    std::function<std::string(
+        const std::string&, const std::string&, luciole::ArchiveFormat, luciole::ArchiveCompressionLevel,
+        const std::string&
+    )>
         submit,
-    std::function<void()> cancel
+    std::function<void()> cancel, std::size_t archiveCount
 )
     : m_submit(std::move(submit)) {
   setDirection(FlexDirection::Vertical);
   setAlign(FlexAlign::Stretch);
   luciole::applyDialogStyle(*this);
-  addChild(luciole::dialogHeader(compress ? "Compress" : "Extract Archive", compress ? "file-zip" : "archive", cancel));
+  const bool batch = !compress && archiveCount > 1;
+  addChild(
+      luciole::dialogHeader(
+          compress    ? "Compress"
+              : batch ? "Extract Archives"
+                      : "Extract Archive",
+          compress ? "file-zip" : "archive", cancel
+      )
+  );
   auto scroll =
       ui::scrollView({.out = &m_scroll, .viewportPaddingH = 0.0F, .viewportPaddingV = 0.0F, .flexGrow = 1.0F});
   scroll->content()->setDirection(FlexDirection::Vertical);
   scroll->content()->setAlign(FlexAlign::Stretch);
   auto body = ui::column({.align = FlexAlign::Stretch, .gap = Style::spaceSm});
   if (compress) {
-    body->addChild(ui::label({.text = "Archive name"}));
+    body->addChild(ui::label({.text = "Archive Name"}));
     body->addChild(ui::input({.out = &m_name, .value = std::move(name), .onSubmit = [this](const std::string&) {
                                 this->submit();
                               }}));
@@ -49,6 +61,7 @@ ArchiveDialog::ArchiveDialog(
                m_format = index;
                value += formats[index].suffix;
                m_name->setValue(value);
+               showCompression(luciole::archiveCompressionLevelAvailable(formats[index].format));
                if (m_passwordSection) {
                  m_password->setValue("");
                  m_confirmation->setValue("");
@@ -57,8 +70,28 @@ ArchiveDialog::ArchiveDialog(
              }}
         )
     );
+    auto compressionSection =
+        ui::column({.out = &m_compressionSection, .align = FlexAlign::Stretch, .gap = Style::spaceSm});
+    compressionSection->addChild(ui::label({.text = "Compression"}));
+    std::vector<ui::SegmentedOption> levelOptions{
+        {.label = "Fast", .glyph = {}, .tooltip = {}},
+        {.label = "Balanced", .glyph = {}, .tooltip = {}},
+        {.label = "Maximum", .glyph = {}, .tooltip = {}}
+    };
+    compressionSection->addChild(
+        ui::segmented(
+            {.options = std::move(levelOptions),
+             .selectedIndex = static_cast<std::size_t>(luciole::ArchiveCompressionLevel::Balanced),
+             .compact = true,
+             .equalSegmentWidths = true,
+             .onChange = [this](std::size_t index) { m_level = static_cast<luciole::ArchiveCompressionLevel>(index); }}
+        )
+    );
+    body->addChild(std::move(compressionSection));
+    const auto formats = luciole::archiveFormats();
+    showCompression(m_format < formats.size() && luciole::archiveCompressionLevelAvailable(formats[m_format].format));
   }
-  body->addChild(ui::label({.text = compress ? "Destination folder" : "New output folder"}));
+  body->addChild(ui::label({.text = compress || batch ? "Destination Folder" : "New Output Folder"}));
   body->addChild(
       ui::input({.out = &m_destination, .value = std::move(destination), .onSubmit = [this](const std::string&) {
                    this->submit();
@@ -67,7 +100,12 @@ ArchiveDialog::ArchiveDialog(
   if (!compress) {
     body->addChild(
         ui::label(
-            {.text = "Extract into a new folder. Existing folders require a conflict decision.",
+            {.text = batch ? std::format(
+                                 "Extract {} archives into separate folders inside this existing folder. Existing "
+                                 "output folders require a conflict decision.",
+                                 archiveCount
+                             )
+                           : "Extract into a new folder. Existing folders require a conflict decision.",
              .fontSize = Style::fontSizeCaption,
              .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
              .maxLines = 2}
@@ -80,7 +118,7 @@ ArchiveDialog::ArchiveDialog(
     section->addChild(ui::input({.out = &m_password, .passwordMode = true, .onSubmit = [this](const std::string&) {
                                    this->submit();
                                  }}));
-    section->addChild(ui::label({.text = "Confirm password"}));
+    section->addChild(ui::label({.text = "Confirm Password"}));
     section->addChild(ui::input({.out = &m_confirmation, .passwordMode = true, .onSubmit = [this](const std::string&) {
                                    this->submit();
                                  }}));
@@ -124,7 +162,7 @@ void ArchiveDialog::submit() {
   const auto error = m_submit(
       m_name ? m_name->value() : "", m_destination->value(),
       luciole::archiveFormats().empty() ? luciole::ArchiveFormat::Zip : luciole::archiveFormats()[m_format].format,
-      m_passwordSection && m_passwordSection->visible() ? m_password->value() : ""
+      m_level, m_passwordSection && m_passwordSection->visible() ? m_password->value() : ""
   );
   m_error->setText(error);
   if (error.empty() && m_passwordSection) {
@@ -138,6 +176,13 @@ void ArchiveDialog::showPassword(bool visible) {
   m_passwordSection->setParticipatesInLayout(visible);
   markLayoutDirty();
 }
+void ArchiveDialog::showCompression(bool visible) {
+  if (m_compressionSection) {
+    m_compressionSection->setVisible(visible);
+    m_compressionSection->setParticipatesInLayout(visible);
+    markLayoutDirty();
+  }
+}
 InputArea* ArchiveDialog::focusArea() const { return (m_name ? m_name : m_destination)->inputArea(); }
 void ArchiveDialog::reveal(const Node* node) { m_scroll->requestScrollIntoView(node); }
 
@@ -149,7 +194,7 @@ ArchivePasswordDialog::ArchivePasswordDialog(
   setDirection(FlexDirection::Vertical);
   setAlign(FlexAlign::Stretch);
   luciole::applyDialogStyle(*this);
-  addChild(luciole::dialogHeader("Archive password", "lock", cancel));
+  addChild(luciole::dialogHeader("Archive Password", "lock", cancel));
   addChild(ui::label({.text = std::move(name), .maxLines = 2, .configure = [](Label& label) {
                         label.setUseMarkup(false);
                       }}));

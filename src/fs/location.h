@@ -14,11 +14,19 @@ namespace luciole {
     static Location trash();
     static Location network();
     bool isNetworkDiscovery() const;
+    // MTP or PTP device root; GVFS lists it empty while the device is locked or not in file transfer mode.
+    bool isDeviceRoot() const;
 
     const std::string& uri() const { return m_uri; }
     std::optional<std::string> nativePath() const;
+    // file:// URI of nativePath() built without GVfs, which would map a FUSE path back to its remote URI.
+    std::optional<std::string> nativeFileUri() const;
     bool isTrash() const;
     bool isNative() const;
+    // Local GVfs administrator namespace, with no authority, credentials, query or fragment.
+    bool isAdmin() const;
+    std::optional<Location> administratorLocation() const;
+    std::optional<Location> unprivilegedLocation() const;
 
     // nullopt at a root.
     std::optional<Location> parent() const;

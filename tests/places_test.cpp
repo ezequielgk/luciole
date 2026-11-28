@@ -170,31 +170,37 @@ namespace {
     Pump pump;
     const auto path = fixture.root / "network-layout/state.toml";
     const auto shared = fixture.root / "network-layout/bookmarks";
-    const auto pin = fixture.pin("existing");
+    const auto home = fixture.location("home");
+    const auto work = fixture.pin("work");
+    const auto extra = fixture.pin("extra");
+    const auto network = luciole::Location::network();
     write(
         path,
-        "schema_version = 1\nplaces_customized = true\nbookmarks = [{label='existing', uri='"
-            + pin.location.uri()
+        "schema_version = 1\nplaces_customized = true\nplace_separators = [2]\nbookmarks = [{label='Home', uri='"
+            + home.uri()
+            + "'}, {label='Network', uri='"
+            + network.uri()
+            + "'}, {label='Trash', uri='trash:///'}, {label='work', uri='"
+            + work.location.uri()
             + "'}]\n"
     );
-    write(shared, pin.location.uri() + " existing\n");
+    write(shared, work.location.uri() + " work\n" + network.uri() + " Network\n");
     luciole::PinService service(path, shared, {});
     service.reload();
     pump.ready(service);
-    const auto network = luciole::Location::network();
-    TEST_CHECK(service.bookmarks().front() == pin && service.bookmarks().back().location == network);
-    TEST_CHECK(service.move(network, 0));
+    // Legacy private Network slots drop without shifting later pins or separators.
+    TEST_CHECK(service.bookmarks().size() == 3);
+    TEST_CHECK(service.bookmarks()[0].location == home);
+    TEST_CHECK(service.bookmarks()[1].location == luciole::Location::trash());
+    TEST_CHECK(service.bookmarks()[2] == work);
+    TEST_CHECK((service.separators() == std::vector<std::size_t>{1}));
+    TEST_CHECK(!service.contains(network));
+    TEST_CHECK(!service.add({{"Network", network, {}}}, 0));
+    // An explicit GTK Network bookmark survives unrelated pin edits without entering Places.
+    TEST_CHECK(service.add({extra}, service.bookmarks().size()));
     pump.ready(service);
-    TEST_CHECK(read(shared) == pin.location.uri() + " existing\n");
-    luciole::PinService restarted(path, shared, {});
-    restarted.reload();
-    pump.ready(restarted);
-    TEST_CHECK(restarted.bookmarks().front().location == network);
-    // An existing shared Network bookmark must not create a second built-in row.
-    replace(shared, read(shared) + network.uri() + " Network\n");
-    restarted.reload();
-    pump.ready(restarted);
-    TEST_CHECK(std::ranges::count(restarted.bookmarks(), network, &luciole::Bookmark::location) == 1);
+    TEST_CHECK(!service.contains(network) && service.contains(extra.location));
+    TEST_CHECK(read(shared).contains(network.uri() + " Network\n"));
   }
   void testPlacesAndPins(const Fixture& fixture) {
     Pump pump;
@@ -215,9 +221,9 @@ namespace {
     TEST_CHECK(!service.contains(stale.location) && !fs::exists(sharedPath));
     const auto& places = service.userPlaces();
     TEST_CHECK(
-        places.size() == 8
+        places.size() == 7
         && places.front().bookmark.label == "Home"
-        && places.back().bookmark.location == luciole::Location::network()
+        && places.back().bookmark.location == luciole::Location::trash()
     );
     const auto documents = std::ranges::find_if(places, [](const auto& p) { return p.bookmark.label == "Documents"; });
     TEST_CHECK(documents != places.end() && documents->bookmark.location == fixture.location("home/My Documents"));
@@ -230,7 +236,8 @@ namespace {
         std::ranges::find(places, std::string("Downloads"), [](const auto& p) { return p.bookmark.label; })->bookmark;
     const luciole::Bookmark trash{"Trash", luciole::Location::trash(), {}};
     const luciole::Bookmark network{"Network", luciole::Location::network(), {}};
-    TEST_CHECK(service.contains(network.location));
+    TEST_CHECK(!service.contains(network.location));
+    TEST_CHECK(!service.add({network}, 0));
     TEST_CHECK(!service.remove(network.location) && !service.rename(network, "changed"));
     TEST_CHECK(!service.setIcon(network, "star"));
     const auto a = fixture.pin("a");
@@ -256,16 +263,6 @@ namespace {
     for (const auto& invalid :
          {std::string{}, std::string(257, 'x'), std::string("line\nbreak"), std::string(1, static_cast<char>(0xff))}) {
       TEST_CHECK(!service.rename(renamed, invalid));
-    }
-    const auto sharedBeforeMove = read(sharedPath);
-    TEST_CHECK(service.move(network.location, 0));
-    pump.ready(service);
-    TEST_CHECK(service.bookmarks().front() == network && read(sharedPath) == sharedBeforeMove);
-    {
-      luciole::PinService reloaded(path, sharedPath, {});
-      reloaded.reload();
-      pump.ready(reloaded);
-      TEST_CHECK(reloaded.bookmarks().front() == network);
     }
     TEST_CHECK(service.move(b.location, 0));
     pump.ready(service);
@@ -382,6 +379,360 @@ namespace {
     dying->reload();
     pump.until([&] { return destroyed; });
   }
+  std::size_t row(const luciole::PinService& service, const luciole::Location& location) {
+    const auto found = std::ranges::find(service.bookmarks(), location, &luciole::Bookmark::location);
+    TEST_CHECK(found != service.bookmarks().end());
+    return static_cast<std::size_t>(found - service.bookmarks().begin());
+  }
+  void testSeparators(const Fixture& fixture) {
+    Pump pump;
+    const auto path = fixture.root / "separators/state.toml";
+    const auto shared = fixture.root / "separators/bookmarks";
+    const auto a = fixture.pin("sep-a");
+    const auto b = fixture.pin("sep-b");
+    const auto c = fixture.pin("sep-c");
+    write(shared, a.location.uri() + " sep-a\n" + b.location.uri() + " sep-b\n" + c.location.uri() + " sep-c\n");
+    luciole::PinService service(path, shared, {});
+    service.reload();
+    pump.ready(service);
+    const auto count = service.bookmarks().size();
+    TEST_CHECK(service.separators().empty());
+
+    // A separator sits in front of a row; never before the first, past the last or twice in one gap.
+    TEST_CHECK(service.addSeparator(row(service, b.location)));
+    // Shown before the write ends, since nothing else would redraw Places for a separator-only change.
+    TEST_CHECK(service.busy() && (service.separators() == std::vector{row(service, b.location)}));
+    pump.ready(service);
+    TEST_CHECK((service.separators() == std::vector{row(service, b.location)}));
+    TEST_CHECK(
+        !service.addSeparator(0) && !service.addSeparator(count) && !service.addSeparator(row(service, b.location))
+    );
+    TEST_CHECK(read(path).contains("place_separators") && !read(shared).contains("separator"));
+    luciole::PinService restarted(path, shared, {});
+    restarted.reload();
+    pump.ready(restarted);
+    TEST_CHECK((restarted.separators() == service.separators()));
+
+    // Moving a pin keeps the separator's row, so the pin crosses it.
+    const auto before = service.separators();
+    TEST_CHECK(service.move(c.location, row(service, a.location)));
+    pump.ready(service);
+    TEST_CHECK(service.separators() == before && row(service, c.location) < service.separators().front());
+    // Removing a pin keeps the separator in front of the same row.
+    const auto ahead = service.bookmarks()[service.separators().front()].location;
+    TEST_CHECK(service.remove(c.location));
+    pump.ready(service);
+    TEST_CHECK(service.bookmarks()[service.separators().front()].location == ahead);
+
+    // Moving and removing a separator.
+    const auto at = service.separators().front();
+    TEST_CHECK(service.moveSeparatorTo(at, at - 1));
+    pump.ready(service);
+    TEST_CHECK((service.separators() == std::vector{at - 1}));
+    TEST_CHECK(service.moveSeparatorTo(at - 1, at));
+    pump.ready(service);
+    TEST_CHECK((service.separators() == std::vector{at}));
+    TEST_CHECK(!service.moveSeparatorTo(at, 0) && !service.removeSeparator(at + 1));
+    TEST_CHECK(service.removeSeparator(at));
+    pump.ready(service);
+    TEST_CHECK(service.separators().empty() && !read(path).contains("place_separators"));
+
+    // Another instance changes only the separators. state.toml isn't watched, so this one still has the old ones:
+    // its next write reports the conflict and adopts the other instance's separators instead of overwriting them.
+    luciole::PinService other(path, shared, {});
+    other.reload();
+    pump.ready(other);
+    TEST_CHECK(other.addSeparator(row(other, b.location)));
+    pump.ready(other);
+    const auto theirs = read(path);
+    TEST_CHECK(service.separators().empty() && service.addSeparator(row(service, a.location)));
+    pump.ready(service);
+    TEST_CHECK(!service.error().empty() && read(path) == theirs);
+    TEST_CHECK((service.separators() == other.separators()));
+
+    // A write that can't read state.toml keeps showing the separators on record, not the unsaved ones.
+    const auto kept = service.separators();
+    write(path, "schema_version = 999\n");
+    TEST_CHECK(service.addSeparator(row(service, a.location)));
+    pump.until([&] { return !service.busy(); });
+    TEST_CHECK(!service.error().empty() && service.separators() == kept && read(path) == "schema_version = 999\n");
+  }
+  void testSeparatorGaps(const Fixture& fixture) {
+    Pump pump;
+    const auto path = fixture.root / "gaps/state.toml";
+    const auto shared = fixture.root / "gaps/bookmarks";
+    const auto a = fixture.pin("gap-a");
+    write(shared, a.location.uri() + " gap-a\n");
+    luciole::PinService service(path, shared, {});
+    service.reload();
+    pump.ready(service);
+    const auto trash = row(service, luciole::Location::trash());
+    const auto after = row(service, a.location);
+    TEST_CHECK(trash > 1 && after == trash + 1);
+
+    const luciole::SeparatorGaps gaps(service);
+    TEST_CHECK(gaps.gap(0) == std::nullopt && gaps.gap(trash) == trash && gaps.free(trash));
+    TEST_CHECK(gaps.nextShown(trash) == after && gaps.previousShown(after) == trash);
+
+    TEST_CHECK(service.addSeparator(after));
+    pump.ready(service);
+    const luciole::SeparatorGaps drawn(service);
+    TEST_CHECK(drawn.gap(after) == after && drawn.separatorAbove(after) == after && !drawn.free(after));
+    TEST_CHECK(drawn.free(trash));
+  }
+  // Pins dropped next to a separator land on the side of its line the drop line showed, and the separators stay with
+  // the rows that don't move.
+  void testSeparatorDrops(const Fixture& fixture) {
+    Pump pump;
+    const auto path = fixture.root / "drops/state.toml";
+    const auto shared = fixture.root / "drops/bookmarks";
+    const auto a = fixture.pin("drop-a");
+    const auto b = fixture.pin("drop-b");
+    const auto c = fixture.pin("drop-c");
+    const auto d = fixture.pin("drop-d");
+    const auto e = fixture.pin("drop-e");
+    write(
+        shared,
+        a.location.uri()
+            + " drop-a\n"
+            + b.location.uri()
+            + " drop-b\n"
+            + c.location.uri()
+            + " drop-c\n"
+            + d.location.uri()
+            + " drop-d\n"
+    );
+    luciole::PinService service(path, shared, {});
+    service.reload();
+    pump.ready(service);
+    const auto first = row(service, a.location);
+    // The pins from `a` on, with "|" for a separator, to compare whole layouts.
+    const auto layout = [&] {
+      std::string text;
+      for (std::size_t i = first; i < service.bookmarks().size(); ++i) {
+        if (std::ranges::contains(service.separators(), i)) {
+          text += "| ";
+        }
+        text += service.bookmarks()[i].label + " ";
+      }
+      return text;
+    };
+    const auto pin = [&](const luciole::Bookmark& place) { return service.bookmarks()[row(service, place.location)]; };
+    TEST_CHECK(service.addSeparator(row(service, c.location)));
+    pump.ready(service);
+    TEST_CHECK(layout() == "drop-a drop-b | drop-c drop-d ");
+
+    // Dropped below the line in front of c: b goes under it, in front of c.
+    TEST_CHECK(service.add({pin(b)}, row(service, c.location), true));
+    pump.ready(service);
+    TEST_CHECK(layout() == "drop-a | drop-b drop-c drop-d ");
+    // Dropped above the line it now sits under: b goes back over it.
+    TEST_CHECK(service.add({pin(b)}, row(service, b.location), false));
+    pump.ready(service);
+    TEST_CHECK(layout() == "drop-a drop-b | drop-c drop-d ");
+    // The row right under a separator, dragged elsewhere, leaves the separator in front of the row after it.
+    TEST_CHECK(service.add({pin(c)}, row(service, a.location)));
+    pump.ready(service);
+    TEST_CHECK(layout() == "drop-c drop-a drop-b | drop-d ");
+    // A new pin dropped below or above a line.
+    TEST_CHECK(service.add({e}, row(service, d.location), true));
+    pump.ready(service);
+    TEST_CHECK(layout() == "drop-c drop-a drop-b | drop-e drop-d ");
+    TEST_CHECK(service.add({pin(e)}, row(service, e.location), false));
+    pump.ready(service);
+    TEST_CHECK(layout() == "drop-c drop-a drop-b drop-e | drop-d ");
+    // Moving the only row of a group away empties it: its separator merges with the next one.
+    TEST_CHECK(service.addSeparator(row(service, a.location)));
+    pump.ready(service);
+    TEST_CHECK(service.addSeparator(row(service, b.location)));
+    pump.ready(service);
+    TEST_CHECK(layout() == "drop-c | drop-a | drop-b drop-e | drop-d ");
+    TEST_CHECK(service.add({pin(a)}, row(service, d.location), true));
+    pump.ready(service);
+    TEST_CHECK(layout() == "drop-c | drop-b drop-e | drop-a drop-d ");
+  }
+  void testSeparatorsFollowExternalChanges(const Fixture& fixture) {
+    Pump pump;
+    const auto path = fixture.root / "external/state.toml";
+    const auto shared = fixture.root / "external/bookmarks";
+    const auto a = fixture.pin("ext-a");
+    const auto b = fixture.pin("ext-b");
+    const auto c = fixture.pin("ext-c");
+    const auto d = fixture.pin("ext-d");
+    const auto line = [](const luciole::Bookmark& pin) { return pin.location.uri() + " " + pin.label + "\n"; };
+    write(shared, line(a) + line(b) + line(c) + line(d));
+    luciole::PinService service(path, shared, {});
+    service.reload();
+    pump.ready(service);
+    TEST_CHECK(service.addSeparator(row(service, c.location)));
+    pump.ready(service);
+    const auto inFront = [&](const luciole::PinService& pins, const luciole::Bookmark& pin) {
+      return pins.separators() == std::vector{row(pins, pin.location)};
+    };
+    const auto restartedInFront = [&](const luciole::Bookmark& pin) {
+      luciole::PinService restarted(path, shared, {});
+      restarted.reload();
+      pump.ready(restarted);
+      return inFront(restarted, pin);
+    };
+
+    // Another application unpins a place above the separator: the separator stays in front of c, now and after a
+    // restart, instead of keeping its row number and landing in front of d.
+    replace(shared, line(b) + line(c) + line(d));
+    service.reload();
+    pump.ready(service);
+    TEST_CHECK(inFront(service, c) && restartedInFront(c));
+    // ... unpins the place right below it: it moves to the next one still listed.
+    replace(shared, line(b) + line(d));
+    service.reload();
+    pump.ready(service);
+    TEST_CHECK(inFront(service, d) && restartedInFront(d));
+    // ... and reorders them: it stays in front of d wherever d goes.
+    replace(shared, line(d) + line(b));
+    service.reload();
+    pump.ready(service);
+    TEST_CHECK(inFront(service, d) && restartedInFront(d));
+    // A later write from this instance stores the moved separator.
+    TEST_CHECK(service.addSeparator(row(service, b.location)));
+    pump.ready(service);
+    TEST_CHECK(service.error().empty() && service.separators().size() == 2);
+  }
+  void testSeparatorHeadings(const Fixture& fixture) {
+    Pump pump;
+    const auto path = fixture.root / "headings/state.toml";
+    const auto shared = fixture.root / "headings/bookmarks";
+    const auto a = fixture.pin("head-a");
+    const auto b = fixture.pin("head-b");
+    const auto c = fixture.pin("head-c");
+    write(shared, a.location.uri() + " head-a\n" + b.location.uri() + " head-b\n" + c.location.uri() + " head-c\n");
+    luciole::PinService service(path, shared, {});
+    service.reload();
+    pump.ready(service);
+    const auto first = row(service, a.location);
+    const auto second = row(service, c.location);
+    TEST_CHECK(service.addSeparator(first));
+    pump.ready(service);
+    TEST_CHECK(service.addSeparator(second));
+    pump.ready(service);
+
+    // A heading belongs to one separator; a bad one or a missing separator is refused.
+    TEST_CHECK(service.separatorHeading(first).empty() && !service.setSeparatorHeading(first + 1, "Nowhere"));
+    TEST_CHECK(!service.setSeparatorHeading(first, "Bad\nline"));
+    TEST_CHECK(!service.setSeparatorHeading(first, "   ") && !service.setSeparatorHeading(first, "\u00a0\u3000"));
+    TEST_CHECK(service.setSeparatorHeading(first, "Projects"));
+    pump.ready(service);
+    TEST_CHECK(service.separatorHeading(first) == "Projects" && service.separatorHeading(second).empty());
+    TEST_CHECK(read(path).contains("Projects") && !read(shared).contains("Projects"));
+    luciole::PinService restarted(path, shared, {});
+    restarted.reload();
+    pump.ready(restarted);
+    TEST_CHECK(restarted.separatorHeading(first) == "Projects");
+
+    // Moving the separator takes its heading along.
+    TEST_CHECK(service.moveSeparatorTo(first, first + 1));
+    pump.ready(service);
+    TEST_CHECK(service.separatorHeading(first + 1) == "Projects" && service.separatorHeading(second).empty());
+    // Removing a pin in front of it keeps the heading with its separator.
+    TEST_CHECK(service.remove(a.location));
+    pump.ready(service);
+    TEST_CHECK(service.separatorHeading(first) == "Projects");
+    // An empty heading turns it back into a plain line, and the key leaves the file.
+    TEST_CHECK(service.setSeparatorHeading(first, {}));
+    pump.ready(service);
+    TEST_CHECK(service.separatorHeading(first).empty() && !read(path).contains("place_separator_headings"));
+
+    // Another instance gives the separator a heading; this one, still without it, reports the conflict on its next
+    // write and takes the heading instead of dropping it.
+    restarted.reload();
+    pump.ready(restarted);
+    TEST_CHECK(restarted.setSeparatorHeading(first, "Theirs"));
+    pump.ready(restarted);
+    const auto theirs = read(path);
+    TEST_CHECK(service.separatorHeading(first).empty() && service.removeSeparator(first + 1));
+    pump.ready(service);
+    TEST_CHECK(!service.error().empty() && read(path) == theirs && service.separatorHeading(first) == "Theirs");
+  }
+  void testMergedHeadings(const Fixture& fixture) {
+    Pump pump;
+    const auto path = fixture.root / "merged-headings/state.toml";
+    const auto shared = fixture.root / "merged-headings/bookmarks";
+    const auto x = fixture.pin("merge-x");
+    const auto y = fixture.pin("merge-y");
+    const auto z = fixture.pin("merge-z");
+    write(shared, x.location.uri() + " merge-x\n" + y.location.uri() + " merge-y\n" + z.location.uri() + " merge-z\n");
+    luciole::PinService service(path, shared, {});
+    service.reload();
+    pump.ready(service);
+    // "Solo" heads a group of one pin, x; "Rest" heads y and z.
+    for (const auto& [pin, heading] : {std::pair{x, "Solo"}, std::pair{y, "Rest"}}) {
+      TEST_CHECK(service.addSeparator(row(service, pin.location)));
+      pump.ready(service);
+      TEST_CHECK(service.setSeparatorHeading(row(service, pin.location), heading));
+      pump.ready(service);
+    }
+    // Unpinning x empties its group: the two separators become one, in front of y, and it heads y's group.
+    TEST_CHECK(service.remove(x.location));
+    pump.ready(service);
+    TEST_CHECK((service.separators() == std::vector{row(service, y.location)}));
+    TEST_CHECK(service.separatorHeading(row(service, y.location)) == "Rest");
+  }
+  // A pin dropped next to a headed separator leaves each heading on its line.
+  void testHeadingsFollowDrops(const Fixture& fixture) {
+    Pump pump;
+    const auto path = fixture.root / "drop-headings/state.toml";
+    const auto shared = fixture.root / "drop-headings/bookmarks";
+    const auto p = fixture.pin("hd-p");
+    const auto q = fixture.pin("hd-q");
+    const auto r = fixture.pin("hd-r");
+    write(shared, p.location.uri() + " hd-p\n" + q.location.uri() + " hd-q\n" + r.location.uri() + " hd-r\n");
+    luciole::PinService service(path, shared, {});
+    service.reload();
+    pump.ready(service);
+    for (const auto& [pin, heading] : {std::pair{q, "Top"}, std::pair{r, "Low"}}) {
+      TEST_CHECK(service.addSeparator(row(service, pin.location)));
+      pump.ready(service);
+      TEST_CHECK(service.setSeparatorHeading(row(service, pin.location), heading));
+      pump.ready(service);
+    }
+    const auto pin = [&](const luciole::Bookmark& place) { return service.bookmarks()[row(service, place.location)]; };
+    // p dropped below the "Top" line: "Top" now sits in front of p, "Low" still in front of r.
+    TEST_CHECK(service.add({pin(p)}, row(service, q.location), true));
+    pump.ready(service);
+    TEST_CHECK(service.separatorHeading(row(service, p.location)) == "Top");
+    TEST_CHECK(service.separatorHeading(row(service, r.location)) == "Low");
+    // p and q dropped below the "Low" line empty the "Top" group: the lines merge, and "Low" heads the rows below.
+    TEST_CHECK(service.add({pin(p), pin(q)}, row(service, r.location), true));
+    pump.ready(service);
+    TEST_CHECK((service.separators() == std::vector{row(service, p.location)}));
+    TEST_CHECK(service.separatorHeading(row(service, p.location)) == "Low");
+  }
+  void testHeadingsFollowExternalChanges(const Fixture& fixture) {
+    Pump pump;
+    const auto path = fixture.root / "external-headings/state.toml";
+    const auto shared = fixture.root / "external-headings/bookmarks";
+    const auto a = fixture.pin("exth-a");
+    const auto b = fixture.pin("exth-b");
+    const auto c = fixture.pin("exth-c");
+    const auto line = [](const luciole::Bookmark& pin) { return pin.location.uri() + " " + pin.label + "\n"; };
+    write(shared, line(a) + line(b) + line(c));
+    luciole::PinService service(path, shared, {});
+    service.reload();
+    pump.ready(service);
+    TEST_CHECK(service.addSeparator(row(service, c.location)));
+    pump.ready(service);
+    TEST_CHECK(service.setSeparatorHeading(row(service, c.location), "Last"));
+    pump.ready(service);
+    // Another application unpins a place above it: the heading stays with its separator, in front of c.
+    replace(shared, line(b) + line(c));
+    service.reload();
+    pump.ready(service);
+    TEST_CHECK(service.separatorHeading(row(service, c.location)) == "Last");
+    luciole::PinService restarted(path, shared, {});
+    restarted.reload();
+    pump.ready(restarted);
+    TEST_CHECK((restarted.separators() == std::vector{row(restarted, c.location)}));
+    TEST_CHECK(restarted.separatorHeading(row(restarted, c.location)) == "Last");
+  }
 } // namespace
 
 int main() {
@@ -390,6 +741,14 @@ int main() {
     testSharedDocument(fixture);
     testPlacesAndPins(fixture);
     testExistingNetworkLayout(fixture);
+    testSeparators(fixture);
+    testSeparatorGaps(fixture);
+    testSeparatorDrops(fixture);
+    testSeparatorsFollowExternalChanges(fixture);
+    testSeparatorHeadings(fixture);
+    testMergedHeadings(fixture);
+    testHeadingsFollowDrops(fixture);
+    testHeadingsFollowExternalChanges(fixture);
     std::println("Shared bookmarks and Places checks passed");
     return 0;
   } catch (const std::exception& error) {

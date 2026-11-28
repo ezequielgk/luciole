@@ -1,10 +1,11 @@
-# Installation and startup
+# Installation
 
 Luciole needs a Wayland session with EGL/OpenGL ES support. Neither the Noctalia shell nor a particular compositor is required.
 
-Prefer a distribution package when one is available; it provides the simplest installation and upgrade path. Otherwise, build from source as described below. Package maintainers will find dependencies and install layout in [PACKAGING.md](../../PACKAGING.md).
+> [!NOTE]
+> Trash and remote folders require GVfs: your distribution's GIO/GVfs services, the backends you need (SFTP/SSH, SMB, WebDAV) and a session D-Bus connection. Without a backend, a remote address can fail with **Operation not supported**.
 
-**Trash and remote folders require GVfs.** Install and enable your distribution's GIO/GVfs services and the backends for SFTP/SSH, SMB or WebDAV as needed, with a working session D-Bus connection. An SSH client alone does not provide SFTP browsing. Without the relevant backend, a remote address can fail with **Operation not supported** before a login prompt appears. See [network folders](browsing.md#network-folders) for connection examples and troubleshooting, and the distribution-specific setup below.
+Prefer a distribution package when one exists. Otherwise [build from source](building.md). Package maintainers find dependencies and the install layout in [PACKAGING.md](../../PACKAGING.md). To use Luciole for other applications' Open and Save dialogs, see [File picker](file-picker.md).
 
 ## Arch Linux
 
@@ -16,15 +17,94 @@ paru -S luciole-git
 yay -S luciole-git
 ```
 
-Optional helpers for video, PDF and archive support and network locations are listed as optional dependencies; see [optional features](#optional-features).
+The optional helpers are listed as optional dependencies; see [optional features](#optional-features).
+
+## Fedora
+
+[Terra](https://wiki.fyralabs.com/Terra) provides nightly builds:
+
+```sh
+sudo dnf install luciole-nightly
+```
+
+Alternatively, the [`lemmy/favorites`](https://copr.fedorainfracloud.org/coprs/lemmy/favorites/) COPR repository provides development builds:
+
+```sh
+sudo dnf copr enable lemmy/favorites
+sudo dnf install luciole-git
+```
+
+For Trash and network locations, install `gvfs` and the backends you need, such as `gvfs-smb`.
+
+## openSUSE
+
+The [home:neifua:Noctalia](https://build.opensuse.org/project/show/home:neifua:Noctalia) OBS repository provides `Luciole` for **Tumbleweed** and **Slowroll**.
+
+#### Tumbleweed
+
+```sh
+sudo zypper addrepo --refresh --name 'Noctalia Project' https://download.opensuse.org/repositories/home:neifua:Noctalia/openSUSE_Tumbleweed/home:neifua:Noctalia.repo
+sudo zypper refresh && sudo zypper install luciole
+```
+
+#### Slowroll
+
+```sh
+sudo zypper addrepo --refresh --name 'Noctalia Project' https://download.opensuse.org/repositories/home:neifua:Noctalia/openSUSE_Slowroll/home:neifua:Noctalia.repo
+sudo zypper refresh && sudo zypper install luciole
+```
+
+## Debian and Ubuntu
+
+The NickH APT repository provides Luciole for Debian-based distributions.
+
+### Install the repository signing key
+
+```sh
+wget https://pkg.noctalia.dev/deb/nickh-archive-keyring.deb
+sudo dpkg -i nickh-archive-keyring.deb
+```
+
+### Add the repository
+
+Choose the source matching your distribution:
+
+```sh
+# Debian Trixie
+sudo wget -O /etc/apt/sources.list.d/noctalia-trixie.sources \
+  https://pkg.noctalia.dev/deb/noctalia-trixie.sources
+
+# Debian Sid
+sudo wget -O /etc/apt/sources.list.d/noctalia-unstable.sources \
+  https://pkg.noctalia.dev/deb/noctalia-unstable.sources
+
+# Ubuntu 26.04
+sudo wget -O /etc/apt/sources.list.d/noctalia-resolute.sources \
+  https://pkg.noctalia.dev/deb/noctalia-resolute.sources
+
+# Ubuntu 26.10
+sudo wget -O /etc/apt/sources.list.d/noctalia-stonking.sources \
+  https://pkg.noctalia.dev/deb/noctalia-stonking.sources
+```
+
+### Install Luciole
+
+```sh
+sudo apt update
+sudo apt install luciole
+```
+
+The repository provides `amd64` and `arm64` packages only. For Trash and network locations, install `gvfs` and the backends you need, such as `gvfs-backends`.
 
 ## NixOS
 
-The flake provides a package, NixOS, Home Manager and hjem modules, and a pinned development environment for `x86_64-linux` and `aarch64-linux`. Enable the `nix-command` and `flakes` experimental features in your Nix configuration before using the commands below.
+The flake provides a package, NixOS, Home Manager and hjem modules, and a pinned development environment for `x86_64-linux` and `aarch64-linux`. Enable the `nix-command` and `flakes` experimental features before using the commands below.
+
+Selecting Luciole as the file picker is a separate, optional step; see [File picker on NixOS](file-picker.md#file-picker-on-nixos).
 
 ### GVfs for Trash and remote folders
 
-On NixOS, Trash and remote folders such as `sftp://`, `ssh://`, `smb://` and WebDAV require GVfs services. Installing the Luciole package alone does not enable those services. This also applies to `nix run` and installations managed through Home Manager or hjem.
+On NixOS, Trash and remote folders (`sftp://`, `ssh://`, `smb://`, WebDAV) need GVfs services. The Luciole package alone does not enable them, including with `nix run`, Home Manager or hjem.
 
 Add this to your **NixOS system configuration**:
 
@@ -32,7 +112,7 @@ Add this to your **NixOS system configuration**:
 services.gvfs.enable = true;
 ```
 
-This is a [NixOS service option](https://github.com/NixOS/nixpkgs/blob/master/nixos/modules/services/desktops/gvfs.nix), not a Home Manager option. Rebuild your system, then restart Luciole. If the existing desktop session does not pick up the new service environment, log out and back in.
+This is a [NixOS service option](https://github.com/NixOS/nixpkgs/blob/master/nixos/modules/services/desktops/gvfs.nix), not a Home Manager option. Rebuild, then restart Luciole. If the session does not pick up the new service environment, log out and back in.
 
 ### Try Luciole
 
@@ -65,7 +145,7 @@ The module examples below use `inputs`. Pass it to NixOS modules through `specia
 specialArgs = { inherit inputs; };
 ```
 
-For standalone Home Manager, pass it through `extraSpecialArgs` in `home-manager.lib.homeManagerConfiguration`. With Home Manager's NixOS module, use `home-manager.extraSpecialArgs = { inherit inputs; };`.
+For standalone Home Manager, use `extraSpecialArgs` in `home-manager.lib.homeManagerConfiguration`. With Home Manager's NixOS module, use `home-manager.extraSpecialArgs = { inherit inputs; };`.
 
 ### NixOS module
 
@@ -81,7 +161,7 @@ Import the module in your system configuration and enable Luciole:
 }
 ```
 
-The Luciole module installs the application system-wide. Enable GVfs separately as shown above for Trash and network locations; Luciole's modules do not enable it automatically. Optional DNS-SD discovery also needs `services.avahi.enable = true;`.
+The module installs the application system-wide but does not enable GVfs; enable it as shown. Optional DNS-SD discovery also needs `services.avahi.enable = true;`.
 
 Rebuild using your configuration's host name:
 
@@ -89,7 +169,7 @@ Rebuild using your configuration's host name:
 sudo nixos-rebuild switch --flake .#your-host
 ```
 
-Alternatively, install only the package with `environment.systemPackages = [ inputs.luciole.packages.${pkgs.stdenv.hostPlatform.system}.default ];` in a module receiving `inputs` and `pkgs`, and enable `services.gvfs.enable = true;` yourself. You can omit the package list entry when using one of Luciole's modules, which installs the package for you.
+To install only the package, put `environment.systemPackages = [ inputs.luciole.packages.${pkgs.stdenv.hostPlatform.system}.default ];` in a module receiving `inputs` and `pkgs`, and enable `services.gvfs.enable = true;` yourself. The module makes that list entry unnecessary.
 
 ### Home Manager
 
@@ -112,7 +192,7 @@ With Home Manager already configured, import Luciole's module in your home confi
 }
 ```
 
-Apply it with your usual Home Manager switch command, or rebuild NixOS when Home Manager is integrated into the system configuration. On NixOS, set `services.gvfs.enable = true;` in the system configuration, outside `home-manager.users` or `home.nix`, even when Home Manager installs Luciole. See [GVfs setup](#gvfs-for-trash-and-remote-folders). On other distributions, install and enable the distribution's GIO/GVfs services.
+Apply it with your usual Home Manager switch command, or rebuild NixOS when Home Manager is part of the system configuration. On NixOS, set `services.gvfs.enable = true;` in the system configuration, outside `home-manager.users` or `home.nix`. See [GVfs setup](#gvfs-for-trash-and-remote-folders).
 
 ### hjem
 
@@ -135,7 +215,31 @@ With hjem already configured, add Luciole's module to `hjem.extraModules` in you
 
 Replace `your-user` with your username, then rebuild NixOS.
 
-Both home modules accept `settings` as an attribute set, a TOML string or a path to a TOML file, and validate it at build time by default. Omitting `settings` leaves `config.toml` untouched. The declarative base lives in `~/.config/luciole/config.toml`; GUI changes remain writable in `settings.toml` and take precedence. Reset a preference in Settings to use its declarative value again. See [configuration](configuration.md#files-and-precedence).
+Both home modules accept `settings` as an attribute set, a TOML string or a path to a TOML file, and validate it at build time by default. Omitting `settings` leaves `config.toml` untouched. The declarative base lives in `~/.config/luciole/config.toml`; changes made in Settings stay writable in `settings.toml` and take precedence. Reset a preference in Settings to use its declarative value again. See [configuration.md](configuration.md#files-and-precedence).
+
+### Binary cache
+
+Pre-built binaries are available on [Cachix](https://app.cachix.org/cache/noctalia). Add the cache to the NixOS configuration to avoid compiling locally:
+
+> [!NOTE]
+> To use the binary cache, omit `inputs.nixpkgs.follows` from the Luciole input. Overriding any input changes the derivation hash and causes cache misses.
+
+```nix
+{
+  nix.settings = {
+    extra-substituters = [ "https://noctalia.cachix.org" ];
+    extra-trusted-public-keys = [ "noctalia.cachix.org-1:pCOR47nnMEo5thcxNDtzWpOxNFQsBRglJzxWPp3dkU4=" ];
+  };
+}
+```
+
+`main` may include a commit CI has not cached yet. The [`cachix`](https://github.com/noctalia-dev/luciole/tree/cachix) branch always points to the latest cached commit:
+
+```nix
+{
+  inputs.luciole.url = "github:noctalia-dev/luciole/cachix";
+}
+```
 
 ### Updates and development
 
@@ -145,91 +249,38 @@ Update the pinned input from your configuration directory, then apply your confi
 nix flake update luciole
 ```
 
-For source development, run `nix develop` from a Luciole checkout, then use the [development build commands](#development-builds). [Nix packaging](../../PACKAGING.md#nix-integration) documents the wrapper and runtime integration.
+For source development, run `nix develop` from a checkout, then use the [development builds](building.md#development-builds). [Nix packaging](../../PACKAGING.md#nix-integration) documents the wrapper and runtime integration.
 
-## Build from source
+## GNU Guix
 
-Luciole builds with `just`, Meson and a C++23 compiler (GCC 13+ or Clang 16+).
+The third-party channel [`midnight`](https://codeberg.org/stampede/midnight) provides the `luciole` package in the module `(midnight packages luciole)`. Add it to your channels:
 
-### Arch Linux dependencies
-
-Build and library dependencies:
-
-```sh
-sudo pacman -S --needed base-devel meson just \
-  wayland wayland-protocols libglvnd \
-  glib2 freetype2 fontconfig cairo pango harfbuzz libxkbcommon \
-  gdk-pixbuf2 librsvg libpng libarchive xz acl \
-  tomlplusplus nlohmann-json stb
+```scheme
+(channel
+  (name 'midnight)
+  (url "https://codeberg.org/stampede/midnight.git")
+  (branch "main")
+  (introduction
+    (make-channel-introduction
+      "d97d1568954cfcbf543c9fcdfd5771e2b730ae19"
+      (openpgp-fingerprint
+        "640A 2C3C E948 22D3 394B 40C3 CAFA EECA 00FF 9B1E"))))
 ```
 
-Runtime services and optional helpers:
+Run `guix pull --select=midnight`. The `luciole` package is then available for your configuration or for `guix shell`, which tries it without adding it permanently.
 
-```sh
-sudo pacman -S --needed shared-mime-info glycin gsettings-desktop-schemas dconf \
-  adwaita-icon-theme gvfs gvfs-smb gvfs-dnssd glib-networking \
-  ffmpeg ffmpegthumbnailer poppler 7zip xdg-terminal-exec
-```
-
-GVfs provides Trash and network locations; the remaining helpers enable media and PDF thumbnails, encrypted 7z archives and terminal actions. See [optional features](#optional-features).
-
-### Fedora dependencies
-
-Build and library dependencies:
-
-```sh
-sudo dnf install gcc-c++ meson just \
-  wayland-devel wayland-protocols-devel libglvnd-devel \
-  glib2-devel freetype-devel fontconfig-devel cairo-devel pango-devel harfbuzz-devel libxkbcommon-devel \
-  gdk-pixbuf2-devel librsvg2-devel libpng-devel libarchive-devel xz-devel libacl-devel \
-  tomlplusplus-devel json-devel stb_image_resize2-devel
-```
-
-Runtime services and optional helpers:
-
-```sh
-sudo dnf install shared-mime-info glycin-loaders gsettings-desktop-schemas dconf \
-  adwaita-icon-theme gvfs gvfs-smb glib-networking \
-  ffmpeg-free ffmpegthumbnailer poppler-utils 7zip xdg-terminal-exec
-```
-
-Fedora's `ffmpeg-free` omits some patent-encumbered codecs; the `ffmpeg` package from [RPM Fusion](https://rpmfusion.org/) gives thumbnails for more video formats.
-
-### Other distributions
-
-Install the development packages listed in [PACKAGING.md](../../PACKAGING.md#dependencies).
-
-### Build and install
-
-```sh
-git clone https://github.com/noctalia-dev/luciole.git
-cd luciole
-just build release
-sudo just install release
-```
-
-This installs under `/usr/local`; use `just configure release /usr` before building to choose another prefix. To uninstall, run `sudo ninja -C build-release uninstall` from the same checkout.
-
-### Development builds
-
-Inside the source directory, `just run release` builds and starts Luciole using the source tree's assets, without installing. Do not reuse that asset override in an installed launcher. `just` lists every recipe, and [CONTRIBUTING.md](../../CONTRIBUTING.md) covers checks and code style.
-
-## Start Luciole
-
-```sh
-luciole
-luciole /path/to/folder
-luciole 'file:///path/to/folder'
-```
-
-Without an argument, Luciole opens Home. Supply one directory path or URI to start elsewhere. Remote locations require the corresponding installed GIO/GVfs backend and session services. Luciole connects when you open an unmounted location and presents the provider's login or confirmation requests. See [network folders](browsing.md#network-folders) for SFTP addresses, requirements and troubleshooting. A separate connect-to-server address form is still planned.
-
-Every window runs in one Luciole process. Starting `luciole` while it is already running opens a new window in that process, so additional windows cost far less memory than separate instances. A relative path names a folder under the directory where the command ran. The process exits when its last window closes.
-
-Use `luciole --help` for command syntax and `luciole --version` for the version and build revision. These commands do not open a window. Bash, Zsh and Fish completions are installed with Luciole; `luciole completions bash` also prints the Bash completion script.
-
-Installing Luciole does not automatically make it the default file manager.
+> [!WARNING]
+> Add `gvfs-service-type` to the services of your *system* configuration. Trash and remote folders (`sftp://`, `ssh://`, `smb://`, WebDAV) need it, and the package alone does not enable it.
 
 ## Optional features
 
-Image format coverage depends on the installed GdkPixbuf image loaders (Glycin loaders when GdkPixbuf is built with Glycin). Video/audio thumbnails and metadata need FFmpeg; PDF thumbnails and metadata need Poppler utilities. Encrypted 7z input needs a system 7-Zip executable. Terminal actions need `xdg-terminal-exec` and a suitable terminal. Trash and mounted network locations need the appropriate GIO/GVfs services. Missing helpers leave ordinary local browsing available; [Packaging](../../PACKAGING.md#runtime-integration-and-helpers) lists the full requirements.
+Missing helpers leave ordinary local browsing available. [PACKAGING.md](../../PACKAGING.md#runtime-integration-and-helpers) lists the full requirements.
+
+| Feature | Needs |
+|---|---|
+| Image formats | Installed GdkPixbuf image loaders (Glycin loaders when GdkPixbuf is built with Glycin) |
+| Video and audio thumbnails and metadata | FFmpeg |
+| PDF thumbnails and metadata | Poppler utilities |
+| Encrypted 7z archives | A system 7-Zip executable |
+| Terminal actions | `xdg-terminal-exec` and a suitable terminal |
+| Trash and mounted network locations | GIO/GVfs services |

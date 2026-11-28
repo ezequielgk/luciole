@@ -8,6 +8,7 @@
 #include "browser/browser_controller.h"
 #include "browser/miller_columns.h"
 #include "browser/places.h"
+#include "config/settings.h"
 #include "cursor-shape-v1-client-protocol.h"
 #include "operations/trash_item.h"
 #include "platform/desktop_integration.h"
@@ -27,7 +28,34 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <string>
+
+namespace {
+  luciole::DragAction resolveDropAction(
+      std::uint32_t modifiers, const luciole::Location& destination, bool forcedMove, bool remoteSource,
+      luciole::DropAction preference
+  ) {
+    if (forcedMove || destination == luciole::Location::trash()) {
+      return luciole::DragAction::Move;
+    }
+    if ((modifiers & KeyMod::Alt) != 0) {
+      return luciole::DragAction::Ask;
+    }
+    if ((modifiers & KeyMod::Ctrl) != 0) {
+      return luciole::DragAction::Copy;
+    }
+    if ((modifiers & KeyMod::Shift) != 0) {
+      return luciole::DragAction::Move;
+    }
+    if (!destination.isNative() || remoteSource) {
+      return luciole::DragAction::Copy;
+    }
+    return preference == luciole::DropAction::Menu ? luciole::DragAction::Ask
+        : preference == luciole::DropAction::Copy  ? luciole::DragAction::Copy
+                                                   : luciole::DragAction::Move;
+  }
+} // namespace
 
 DragDropController::DragDropController(
     PageContext& page, WaylandConnection& connection, luciole::PinService& pins, TransferController& transferController,
@@ -197,7 +225,7 @@ luciole::FileDropTarget DragDropController::externalDrop(float x, float y, const
                   finish(false);
                   return;
                 }
-                finish(m_pins.add(bookmarks, slot));
+                finish(m_pins.add(bookmarks, slot.before, slot.belowSeparator));
               },
           .preferred = luciole::DragAction::Copy,
           .copyOnly = true
@@ -268,12 +296,9 @@ luciole::FileDropTarget DragDropController::externalDestination(const luciole::L
               m_page.actionError(std::move(error));
             }
           },
-      .preferred = fromTrash || destination == luciole::Location::trash() ? luciole::DragAction::Move
-          : (m_connection.keyboardModifiers() & KeyMod::Alt) != 0         ? luciole::DragAction::Ask
-          : (m_connection.keyboardModifiers() & KeyMod::Ctrl) != 0        ? luciole::DragAction::Copy
-          : (m_connection.keyboardModifiers() & KeyMod::Shift) != 0       ? luciole::DragAction::Move
-          : !destination.isNative()                                       ? luciole::DragAction::Copy
-                                                                          : luciole::DragAction::Move,
+      .preferred = resolveDropAction(
+          m_connection.keyboardModifiers(), destination, fromTrash, false, m_page.settings().dropAction
+      ),
       .moveOnly = fromTrash || destination == luciole::Location::trash()
   };
 }
@@ -282,23 +307,20 @@ std::optional<std::pair<luciole::Location, LayoutRect>> DragDropController::fore
   if (!m_page.visible() || !m_page.filePane().containsScenePoint(x, y) || m_page.overlay()) {
     return std::nullopt;
   }
+  // A file row drops into the shown folder, like empty space.
   if (const auto index = m_page.fileList()->visible() ? m_page.fileList()->itemAtScene(x, y) : std::nullopt) {
     const auto& rows = m_page.browser().model().rows();
-    if (*index >= rows.size()) {
+    const auto* entry = *index < rows.size() ? m_page.browser().model().entry(rows[*index]) : nullptr;
+    if (entry && !entry->symlink && entry->type == luciole::FileType::Directory) {
+      auto location = entry->location();
+      if (!luciole::transferLocationSupported(location)) {
+        return std::nullopt;
+      }
+      if (auto rect = m_page.fileList()->itemRect(*index)) {
+        return std::pair(std::move(location), *rect);
+      }
       return std::nullopt;
     }
-    const auto* entry = m_page.browser().model().entry(rows[*index]);
-    if (!entry || entry->symlink || entry->type != luciole::FileType::Directory) {
-      return std::nullopt;
-    }
-    auto location = entry->location();
-    if (!luciole::transferLocationSupported(location)) {
-      return std::nullopt;
-    }
-    if (auto rect = m_page.fileList()->itemRect(*index)) {
-      return std::pair(std::move(location), *rect);
-    }
-    return std::nullopt;
   }
   const auto& location = m_page.browser().model().snapshot().location;
   if (location && luciole::transferLocationSupported(*location) && m_page.browser().searchQuery().empty()) {
@@ -393,6 +415,10 @@ std::optional<DragDropController::DropTarget> DragDropController::dropTarget() c
   if (!m_externalHover && (!m_drag || m_drag->sourcePin)) {
     return std::nullopt;
   }
+  if (m_sidebar.drawerContains(m_page.pointerX(), m_page.pointerY())
+      && (!m_sidebar.visible() || !m_sidebar.places().containsScenePoint(m_page.pointerX(), m_page.pointerY()))) {
+    return std::nullopt;
+  }
   if (const auto place =
           m_sidebar.visible() ? m_sidebar.places().dropFolderAt(m_page.pointerX(), m_page.pointerY()) : std::nullopt) {
     if (validDropFolder(place->location)) {
@@ -409,7 +435,8 @@ std::optional<DragDropController::DropTarget> DragDropController::dropTarget() c
       }
     }
   }
-  if (m_page.upButton().containsScenePoint(m_page.pointerX(), m_page.pointerY())
+  if (m_page.upButton().visible()
+      && m_page.upButton().containsScenePoint(m_page.pointerX(), m_page.pointerY())
       && m_page.browser().model().snapshot().location) {
     if (const auto location = m_page.browser().model().snapshot().location->parent()) {
       if (validDropFolder(*location)) {
@@ -429,16 +456,15 @@ std::optional<DragDropController::DropTarget> DragDropController::dropTarget() c
     if (const auto index = m_page.millerView().columnAt(m_page.pointerX(), m_page.pointerY())) {
       const auto* grid = m_page.millerView().view(*index);
       const auto& model = m_miller.columns()[*index]->browser->model();
-      if (const auto row = grid->itemAtScene(m_page.pointerX(), m_page.pointerY())) {
-        if (*row < model.rows().size()) {
-          const auto* entry = model.entry(model.rows()[*row]);
-          if (entry && entry->type == luciole::FileType::Directory && !entry->symlink) {
-            if (auto location = entry->location(); validDropFolder(location)) {
-              return DropTarget{std::move(location), *grid->itemRect(*row), entry->id};
-            }
+      // A file row drops into the column's folder, like empty space; an invalid folder row denies.
+      if (const auto row = grid->itemAtScene(m_page.pointerX(), m_page.pointerY()); row && *row < model.rows().size()) {
+        const auto* entry = model.entry(model.rows()[*row]);
+        if (entry && entry->type == luciole::FileType::Directory && !entry->symlink) {
+          if (auto location = entry->location(); validDropFolder(location)) {
+            return DropTarget{std::move(location), *grid->itemRect(*row), entry->id};
           }
+          return std::nullopt;
         }
-        return std::nullopt;
       }
       const auto& folder = model.snapshot().location;
       if (folder && validDropFolder(*folder)) {
@@ -448,19 +474,18 @@ std::optional<DragDropController::DropTarget> DragDropController::dropTarget() c
     return std::nullopt;
   }
   if (m_page.fileList()->visible()) {
+    // A file row drops into the shown folder, like empty space; an invalid folder row denies.
     if (const auto index = m_page.fileList()->itemAtScene(m_page.pointerX(), m_page.pointerY())) {
       const auto& rows = m_page.browser().model().rows();
-      if (*index < rows.size()) {
-        const auto* entry = m_page.browser().model().entry(rows[*index]);
-        if (entry != nullptr && entry->type == luciole::FileType::Directory && !entry->symlink) {
-          if (auto location = entry->location(); validDropFolder(location)) {
-            if (const auto rect = m_page.fileList()->itemRect(*index)) {
-              return DropTarget{std::move(location), *rect, entry->id};
-            }
+      const auto* entry = *index < rows.size() ? m_page.browser().model().entry(rows[*index]) : nullptr;
+      if (entry != nullptr && entry->type == luciole::FileType::Directory && !entry->symlink) {
+        if (auto location = entry->location(); validDropFolder(location)) {
+          if (const auto rect = m_page.fileList()->itemRect(*index)) {
+            return DropTarget{std::move(location), *rect, entry->id};
           }
         }
+        return std::nullopt;
       }
-      return std::nullopt;
     }
   }
   const auto& location = m_page.browser().model().snapshot().location;
@@ -470,7 +495,7 @@ std::optional<DragDropController::DropTarget> DragDropController::dropTarget() c
   return std::nullopt;
 }
 
-std::optional<std::size_t> DragDropController::pinDropSlot() const {
+std::optional<luciole::PinSlot> DragDropController::pinDropSlot() const {
   if (!m_drag || !m_pins.editable() || !m_sidebar.visible()) {
     return std::nullopt;
   }
@@ -520,7 +545,7 @@ void DragDropController::startFileDrag(const std::vector<luciole::EntryId>& ids)
       m_dragArtwork = m_icons.request(
           luciole::iconSource(entry->icon),
           static_cast<int>(std::ceil(
-              (m_page.viewMode() == luciole::ViewMode::Grid ? m_page.gridIconSize() : 24)
+              (m_page.viewMode() == luciole::ViewMode::Grid ? m_page.gridIconSize() : m_page.rowIconSize())
               * m_page.surface().effectiveBufferScale()
           ))
       );
@@ -724,8 +749,6 @@ void DragDropController::layout(Renderer& renderer) {
   luciole::FileIconSource icon{.names = {"folder"}, .filePath = {}, .desktopFile = {}};
   if (m_drag->sourcePin == luciole::Location::trash()) {
     icon.names = {"user-trash"};
-  } else if (m_drag->sourcePin == luciole::Location::network()) {
-    icon.names = {"network-workgroup"};
   }
   if (!m_drag->entries.empty()) {
     if (const auto* entry = m_page.browser().model().entry(m_drag->entries.front().id)) {
@@ -746,22 +769,22 @@ void DragDropController::layout(Renderer& renderer) {
   } else if (slot) {
     m_sidebar.showDropLine(renderer, *slot);
   }
-  const bool copy = m_lastDropTarget
-      && m_lastDropTarget->location != luciole::Location::trash()
-      && !m_drag->entries.front().location.isTrash()
-      && ((m_connection.keyboardModifiers() & KeyMod::Ctrl) != 0
-          || ((m_connection.keyboardModifiers() & KeyMod::Shift) == 0
-              && (!m_lastDropTarget->location.isNative()
-                  || std::ranges::any_of(m_drag->entries, [](const auto& source) {
-                       return !source.location.isNative();
-                     }))));
+  const bool remoteSource =
+      std::ranges::any_of(m_drag->entries, [](const auto& source) { return !source.location.isNative(); });
+  const bool fromTrash = !m_drag->entries.empty() && m_drag->entries.front().location.isTrash();
+  std::optional<luciole::DragAction> action;
+  if (m_lastDropTarget) {
+    action = resolveDropAction(
+        m_connection.keyboardModifiers(), m_lastDropTarget->location, fromTrash, remoteSource,
+        m_page.settings().dropAction
+    );
+  }
   const auto shape = slot
       ? (m_drag->sourcePin ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COPY)
-      : m_lastDropTarget
-      ? ((m_connection.keyboardModifiers() & KeyMod::Alt) != 0 ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CONTEXT_MENU
-             : copy                                            ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COPY
-                                                               : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE)
-      : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NO_DROP;
+      : action ? (*action == luciole::DragAction::Ask        ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CONTEXT_MENU
+                      : *action == luciole::DragAction::Copy ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COPY
+                                                             : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE)
+               : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NO_DROP;
   m_connection.extension<luciole::DesktopIntegration>().setCursorShape(m_connection.lastInputSerial(), shape);
 }
 
@@ -771,15 +794,6 @@ void DragDropController::finishDrag() {
   const auto previous = m_lastDropTarget;
   const auto slot = pinDropSlot();
   const auto drag = *m_drag;
-  const bool copy = target
-      && target->location != luciole::Location::trash()
-      && !drag.entries.front().location.isTrash()
-      && ((m_connection.keyboardModifiers() & KeyMod::Ctrl) != 0
-          || ((m_connection.keyboardModifiers() & KeyMod::Shift) == 0
-              && target
-              && (!target->location.isNative() || std::ranges::any_of(drag.entries, [](const auto& source) {
-                   return !source.location.isNative();
-                 }))));
   cancelDrag();
   if (!current) {
     return;
@@ -791,18 +805,22 @@ void DragDropController::finishDrag() {
       sources.push_back(entry.location);
     }
     m_page.setActionMessage({});
-    const bool ask =
-        target->location != luciole::Location::trash() && (m_connection.keyboardModifiers() & KeyMod::Alt) != 0;
+    const bool remoteSource =
+        std::ranges::any_of(drag.entries, [](const auto& source) { return !source.location.isNative(); });
+    const bool fromTrash = !drag.entries.empty() && drag.entries.front().location.isTrash();
+    const auto action = resolveDropAction(
+        m_connection.keyboardModifiers(), target->location, fromTrash, remoteSource, m_page.settings().dropAction
+    );
     luciole::DropOptions options{
-        .action = ask ? luciole::DragAction::Ask
-            : copy    ? luciole::DragAction::Copy
-                      : luciole::DragAction::Move,
+        .action = action,
         .canCopy = true,
         .canMove = true,
+        .x = m_page.pointerX(),
+        .y = m_page.pointerY(),
         .select = [](luciole::TransferAction) { return true; }
     };
     m_transferController.receiveDrop({std::move(sources), false}, target->location, std::move(options), [](bool) {});
   } else if (slot) {
-    m_sidebar.pinFolders(drag.bookmarks, *slot);
+    m_sidebar.pinFolders(drag.bookmarks, slot->before, slot->belowSeparator);
   }
 }

@@ -5,6 +5,7 @@
 #include "app/page/drag_drop_controller.h"
 #include "app/page/menu_controller.h"
 #include "app/page/page_context.h"
+#include "app/page/properties_controller.h"
 #include "app/page/rename_controller.h"
 #include "app/page/sidebar_controller.h"
 #include "browser/browser_controller.h"
@@ -13,9 +14,12 @@
 #include "config/view_preference_writer.h"
 #include "core/input/key_symbols.h"
 #include "cursor-shape-v1-client-protocol.h"
+#include "fs/directory_entries.h"
 #include "fs/drive_monitor.h"
+#include "fs/file_metadata.h"
 #include "platform/desktop_integration.h"
 #include "render/animation/animation_manager.h"
+#include "ui/browser/action_shortcuts.h"
 #include "ui/browser/places_sidebar.h"
 #include "ui/builders.h"
 #include "ui/palette.h"
@@ -30,17 +34,20 @@
 SidebarController::SidebarController(
     PageContext& page, luciole::PinService& pins, luciole::DriveMonitor& drives,
     luciole::ViewPreferenceWriter& preferences, AnimationManager& animations, MenuController& menus,
-    RenameController& renamer, DragDropController& drags
+    RenameController& renamer, PropertiesController& properties, DragDropController& drags
 )
     : m_page(page), m_pins(pins), m_drives(drives), m_preferences(preferences), m_animations(animations),
-      m_menus(menus), m_renamer(renamer), m_drags(drags) {}
+      m_menus(menus), m_renamer(renamer), m_properties(properties), m_drags(drags) {}
 
 void SidebarController::load(const luciole::BrowserSettings& settings) {
   m_sidebarWidth = settings.sidebarWidth;
-  m_showSidebar = settings.showSidebar;
+  m_state.setPreferred(settings.showSidebar);
+  (void)m_state.updateWidth(static_cast<float>(m_page.surface().width()));
+  m_reveal = visible() ? 1.0F : 0.0F;
   m_sidebarTree = settings.sidebarTree;
   m_showDrives = settings.showDrives;
   m_showNetwork = settings.showNetwork;
+  m_showToggle = settings.showSidebarButton;
 }
 
 void SidebarController::applySettings(
@@ -70,10 +77,15 @@ void SidebarController::applySettings(
   if (force || before.sidebarWidth != settings.sidebarWidth) {
     m_sidebarWidth = settings.sidebarWidth;
   }
+  m_showToggle = settings.showSidebarButton;
+  if (m_toggle) {
+    m_toggle->setVisible(m_showToggle);
+    m_toggle->setParticipatesInLayout(m_showToggle);
+  }
 }
 
 void SidebarController::setVisible(bool visible, bool persist) {
-  if (visible == m_showSidebar) {
+  if (!m_state.compact() && visible == m_state.visible()) {
     return;
   }
   m_page.dispatcher().cancelPointerCapture();
@@ -81,7 +93,8 @@ void SidebarController::setVisible(bool visible, bool persist) {
     m_drags.cancelDrag();
   }
   m_page.captureViewAnchor();
-  m_showSidebar = visible;
+  m_state.setPreferred(visible);
+  revealDrawer();
   if (!visible) {
     m_restorePlaceFocus.reset();
     for (const Node* node = m_page.dispatcher().focusedArea(); node != nullptr; node = node->parent()) {
@@ -98,14 +111,21 @@ void SidebarController::setVisible(bool visible, bool persist) {
 }
 
 float SidebarController::width() const {
-  return m_showSidebar ? static_cast<float>(std::min(m_sidebarWidth, maximumWidth())) + kWorkspaceInset : 0.0F;
+  return !m_state.compact()
+      ? (static_cast<float>(std::min(m_sidebarWidth, maximumWidth())) + kWorkspaceInset) * m_reveal
+      : 0.0F;
 }
 
-float SidebarController::controlWidth() const { return m_showSidebar ? width() - kGapInset : 0.0F; }
+float SidebarController::controlWidth() const {
+  return visible() || m_reveal > 0
+      ? static_cast<float>(std::min(m_sidebarWidth, maximumWidth())) + kWorkspaceInset - kGapInset
+      : 0.0F;
+}
 
 int SidebarController::maximumWidth() const {
   return std::clamp(
-      static_cast<int>(m_page.surface().width()) - 320 - static_cast<int>(kWorkspaceInset * 3),
+      static_cast<int>(m_page.surface().width())
+          - (m_state.compact() ? 48 : 320 + static_cast<int>(kWorkspaceInset * 3)),
       luciole::kMinSidebarWidth, luciole::kMaxSidebarWidth
   );
 }
@@ -130,6 +150,7 @@ void SidebarController::take(Node& host) {
 }
 
 void SidebarController::giveBack() {
+  dismissDrawer();
   if (m_sidebarBundle && m_sidebarBundle->parent()) {
     m_detachedSidebar = m_sidebarBundle->parent()->removeChild(m_sidebarBundle);
   }
@@ -139,11 +160,11 @@ void SidebarController::reuseFrom(SidebarController& previous) {
   if (&previous == this || !m_sidebarBundle || !previous.m_sidebarBundle) {
     return;
   }
-  auto ready = previous.m_sidebarBundle->removeChild(previous.m_places);
-  auto placeholder = m_sidebarBundle->removeChild(m_places);
+  auto ready = previous.m_sidebarPanel->removeChild(previous.m_places);
+  auto placeholder = m_sidebarPanel->removeChild(m_places);
   std::swap(m_places, previous.m_places);
-  m_sidebarBundle->insertChildAt(0, std::move(ready));
-  previous.m_sidebarBundle->insertChildAt(0, std::move(placeholder));
+  m_sidebarPanel->insertChildAt(0, std::move(ready));
+  previous.m_sidebarPanel->insertChildAt(0, std::move(placeholder));
   m_placesDirty = previous.m_placesDirty;
   previous.m_placesDirty = true;
   configureCallbacks();
@@ -158,10 +179,17 @@ void SidebarController::configureCallbacks() {
   m_places->setOpenCallback([this](const luciole::Location& location) {
     m_page.setActionMessage({});
     m_page.browser().open(location);
+    dismissDrawer();
     m_page.dispatcher().setFocus(m_page.fileList()->focusArea());
   });
   m_places->setContextCallback([this](const luciole::Bookmark& bookmark, float x, float y) {
     m_menus.openPlaceMenu(bookmark, x, y);
+  });
+  m_places->setSeparatorContextCallback([this](std::size_t before, float x, float y) {
+    m_menus.openSeparatorMenu(before, x, y);
+  });
+  m_places->setSeparatorMoveCallback([this](std::size_t from, std::size_t to) {
+    (void)m_pins.moveSeparatorTo(from, to);
   });
   m_places->setDragCallback([this](const luciole::Bookmark& bookmark) { m_drags.startPlaceDrag(bookmark); });
   m_places->setRenameCallback([this](const luciole::Bookmark& bookmark) { m_renamer.openPlaceRename(bookmark); });
@@ -172,21 +200,17 @@ void SidebarController::configureCallbacks() {
 
 void SidebarController::openDrive(const std::string& key) {
   m_page.setActionMessage({});
-  m_drives.mount(
-      key, [this, lifetime = std::weak_ptr(m_lifetime)](std::optional<luciole::Location> root, std::string error) {
-        if (lifetime.expired()) {
-          return;
-        }
-        if (!root) {
-          m_page.actionError(
-              error.empty() ? "Could not mount the drive." : std::format("Could not mount the drive: {}", error)
-          );
-          return;
-        }
-        m_page.browser().open(*root);
-        m_page.dispatcher().setFocus(m_page.fileList()->focusArea());
-      }
-  );
+  m_page.browser().openDrive(m_drives, key, [this, lifetime = std::weak_ptr(m_lifetime)](std::string error) {
+    if (lifetime.expired()) {
+      return;
+    }
+    if (!error.empty()) {
+      m_page.actionError(std::format("Could not mount the drive: {}", error));
+      return;
+    }
+    m_page.dispatcher().setFocus(m_page.fileList()->focusArea());
+  });
+  dismissDrawer();
 }
 
 void SidebarController::removeDrive(const std::string& key) {
@@ -267,9 +291,18 @@ void SidebarController::openDriveMenu(const std::string& key, float x, float y) 
   if (drive == nullptr) {
     return;
   }
-  std::vector<ContextMenuControlEntry> entries{{.id = 1, .label = drive->root ? "Open" : "Mount and open"}};
+  std::vector<ContextMenuControlEntry> entries{
+      {.id = 1, .label = drive->root || drive->activation ? "Open" : "Mount and Open", .glyph = "folder-open"}
+  };
   if (drive->removal != luciole::DriveRemoval::None) {
-    entries.push_back({.id = 2, .label = std::string(luciole::driveRemovalLabel(drive->removal))});
+    entries.push_back(
+        {.id = 2, .label = std::string(luciole::driveRemovalLabel(drive->removal)), .glyph = "player-eject"}
+    );
+  }
+  const bool canShowProperties = drive->root.has_value();
+  if (canShowProperties) {
+    entries.push_back({.label = "", .separator = true});
+    entries.push_back({.id = 3, .label = "Properties", .glyph = "info-circle"});
   }
   m_menus.showContextMenu(
       std::move(entries),
@@ -278,14 +311,28 @@ void SidebarController::openDriveMenu(const std::string& key, float x, float y) 
           openDrive(key);
         } else if (action == 2) {
           removeDrive(key);
+        } else if (action == 3) {
+          const auto* target = m_drives.find(key);
+          if (target == nullptr || !target->root) {
+            return;
+          }
+          luciole::DirectoryEntry entry{
+              .place = *target->root,
+              .name = target->label,
+              .type = luciole::FileType::Directory,
+              .size = std::nullopt,
+              .modifiedSeconds = std::nullopt
+          };
+          entry.setDisplayName(target->label);
+          m_properties.show({std::move(entry)}, true, true);
         }
       },
       {x, y, 1, 1}
   );
 }
 
-void SidebarController::pinFolders(std::vector<luciole::Bookmark> bookmarks, std::size_t before) {
-  if (!m_pins.add(std::move(bookmarks), before)) {
+void SidebarController::pinFolders(std::vector<luciole::Bookmark> bookmarks, std::size_t before, bool belowSeparator) {
+  if (!m_pins.add(std::move(bookmarks), before, belowSeparator)) {
     m_page.actionError(
         m_pins.busy() ? "Pins are being saved. Try again shortly." : "Reload valid pins before editing them."
     );
@@ -366,11 +413,32 @@ std::unique_ptr<Node> SidebarController::buildResizeHandle() {
 }
 
 void SidebarController::detach() {
-  m_detachedSidebar = ui::row(
-      {.align = FlexAlign::Stretch, .gap = kGapInset}, m_places->parent()->removeChild(m_places),
-      m_sidebarResize->parent()->removeChild(m_sidebarResize)
+  auto panel = ui::row(
+      {.out = &m_sidebarPanel, .align = FlexAlign::Stretch, .gap = kGapInset, .participatesInLayout = false},
+      m_places->parent()->removeChild(m_places), m_sidebarResize->parent()->removeChild(m_sidebarResize)
   );
+  m_detachedSidebar = std::make_unique<Node>();
+  m_detachedSidebar->setClipChildren(true);
   m_sidebarBundle = m_detachedSidebar.get();
+  auto scrim = ui::inputArea(
+      {.out = &m_drawerScrim,
+       .acceptedButtons = ~0U,
+       .focusable = false,
+       .tabStop = false,
+       .participatesInLayout = false,
+       .onPress =
+           [this](const InputArea::PointerData& pointer) {
+             if (pointer.pressed) {
+               dismissDrawer();
+             }
+           },
+       .onAxisHandler = [](const auto&) { return true; }}
+  );
+  scrim->addChild(ui::box({.out = &m_scrimFill, .fill = colorSpecFromRole(ColorRole::Scrim)}));
+  m_scrimFill->setHitTestVisible(false);
+  m_sidebarBundle->addChild(std::move(scrim));
+  panel->setZIndex(1);
+  m_sidebarBundle->addChild(std::move(panel));
   m_sidebarBundle->setAnimationManager(&m_animations);
 }
 
@@ -389,7 +457,7 @@ std::unique_ptr<Box> SidebarController::buildDropLine() {
 
 void SidebarController::hideDropLine() { m_placeDropLine->setVisible(false); }
 
-void SidebarController::showDropLine(Renderer& renderer, std::size_t slot) {
+void SidebarController::showDropLine(Renderer& renderer, luciole::PinSlot slot) {
   m_placeDropLine->setVisible(true);
   m_placeDropLine->arrange(renderer, m_places->dropLine(slot));
 }
@@ -398,6 +466,7 @@ void SidebarController::sync(const std::optional<luciole::Location>& location) {
   m_places->setShowHidden(m_page.browser().model().filter().showHidden);
   m_places->sync(location);
   if (m_trashQueryLocation != location) {
+    dismissDrawer();
     m_trashQueryLocation = location;
     refreshTrashAvailability();
   }
@@ -429,28 +498,32 @@ void SidebarController::onFrame() {
 
 void SidebarController::updateDriveUsage() { m_places->updateDriveUsage(); }
 
-std::optional<InputDispatcher::TabFocusSnapshot> SidebarController::invalidate() {
-  std::optional<InputDispatcher::TabFocusSnapshot> placesFocus;
-  if (m_placesDirty) {
-    for (const Node* node = m_page.dispatcher().focusedArea(); node != nullptr; node = node->parent()) {
-      if (node == m_places) {
-        placesFocus = m_page.dispatcher().captureTabFocus();
-        break;
-      }
+bool SidebarController::invalidate() {
+  if (!m_placesDirty) {
+    return false;
+  }
+  for (const Node* node = m_page.dispatcher().focusedArea(); node != nullptr; node = node->parent()) {
+    if (node == m_places) {
+      m_placesFocus = m_page.dispatcher().captureTabFocus();
+      break;
     }
   }
-  if (m_placesDirty) {
-    m_placesDirty = false;
-    m_places->invalidate();
-  }
-  return placesFocus;
+  m_placesDirty = false;
+  m_places->invalidate();
+  return true;
 }
 
 void SidebarController::layout() {
-  m_places->setVisible(m_showSidebar);
-  m_places->setParticipatesInLayout(m_showSidebar);
-  m_sidebarResize->setVisible(m_showSidebar);
-  m_sidebarResize->setParticipatesInLayout(m_showSidebar);
+  const bool show = visible() || m_reveal > 0;
+  m_places->setVisible(show);
+  m_places->setParticipatesInLayout(show);
+  m_sidebarResize->setVisible(visible() && !m_state.compact());
+  m_sidebarResize->setParticipatesInLayout(visible() && !m_state.compact());
+  m_sidebarPanel->setExcludeSubtreeFromTabOrder(!visible());
+  m_toggle->setSelected(visible());
+  m_toggle->setTooltip(
+      luciole::shortcutTooltip(visible() ? "Hide sidebar" : "Show sidebar", luciole::KeybindCommand::ToggleSidebar)
+  );
   const float sidebarWidth = static_cast<float>(std::min(m_sidebarWidth, maximumWidth()));
   m_places->setMinWidth(sidebarWidth);
   m_places->setMaxWidth(sidebarWidth);
@@ -460,16 +533,19 @@ void SidebarController::layoutResizeLine(Renderer& renderer) {
   m_sidebarResizeLine->arrange(renderer, {2.5F, 0, 1.0F, m_sidebarResize->height()});
 }
 
-void SidebarController::restoreFocus(std::optional<InputDispatcher::TabFocusSnapshot> focus, bool covered) {
-  if (focus) {
+void SidebarController::restoreFocus(bool covered) {
+  if (auto focus = std::exchange(m_placesFocus, std::nullopt)) {
     m_page.dispatcher().restoreTabFocus(std::move(*focus));
   }
   if (m_restorePlaceFocus && !covered) {
     const auto location = *std::exchange(m_restorePlaceFocus, std::nullopt);
-    if (m_showSidebar) {
+    if (visible()) {
       if (auto* area = m_places->focusArea(location)) {
         m_page.dispatcher().setFocus(area);
       }
     }
+  }
+  if (!covered) {
+    focusDrawer();
   }
 }

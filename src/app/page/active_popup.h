@@ -22,18 +22,19 @@ public:
     FileRename,
     PlaceRename,
     PlaceIcon,
+    FolderIcon,
     Properties,
     About,
     KeyboardShortcuts,
     QuickPreview,
     Applications,
     TransferConflict,
-    DropAction,
     ArchivePassword,
     Mount,
     RunProgram,
     Operations,
     OperationDetails,
+    SeparatorHeading,
   };
 
   // Takes the popup scene. `content` is the menu or dialog inside it: the scene itself for menus, the dialog

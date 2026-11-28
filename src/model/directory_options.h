@@ -12,7 +12,7 @@
 namespace luciole {
   inline constexpr std::array<int, 9> kGridIconSizes{32, 48, 64, 80, 96, 128, 160, 192, 256};
   inline constexpr int kDefaultGridIconSize = 96;
-  inline constexpr std::array<int, 8> kListIconSizes{16, 20, 24, 28, 32, 40, 48, 64};
+  inline constexpr std::array<int, 8> kRowIconSizes{16, 20, 24, 28, 32, 40, 48, 64};
   inline constexpr int kDefaultListIconSize = 32;
   inline constexpr int kMinSidebarWidth = 160;
   inline constexpr int kMaxSidebarWidth = 400;
@@ -36,6 +36,13 @@ namespace luciole {
   };
   enum class ActivationMode : std::uint8_t { SingleClick, DoubleClick };
   enum class TypingMode : std::uint8_t { Search, Typeahead, Filter };
+  enum class DropAction : std::uint8_t { Menu, Copy, Move };
+  // Where a file picker opens when the requesting application suggests no folder.
+  enum class ChooserStartFolder : std::uint8_t { Home, Last };
+  // Which colors.toml table the palette comes from; Auto follows Noctalia's current mode.
+  enum class ColorScheme : std::uint8_t { Auto, Dark, Light };
+  // When the toolbar shows the File Operations button; Busy keeps it while a job runs or a failed one is listed.
+  enum class OperationsButton : std::uint8_t { Always, Busy, Never };
   // Complete column allocations, including the gap after their contents. Zero
   // is the automatic Name width; metadata always has an explicit allocation.
   inline constexpr std::size_t kDetailsColumnCount = 9;
@@ -87,6 +94,9 @@ namespace luciole {
   inline constexpr std::array<std::string_view, kDetailsColumnCount> kDetailsColumnLabels{
       "Type", "Size", "Modified", "Accessed", "Created", "Owner", "Group", "Permissions", "Location"
   };
+  inline constexpr std::array<std::string_view, kDetailsColumnCount> kDetailsColumnGlyphs{
+      "category", "scale", "pencil", "eye", "calendar-plus", "user", "users", "lock", "map-pin"
+  };
   inline std::string_view detailsColumnName(DetailsColumn column) {
     const auto index = static_cast<std::size_t>(column);
     return index < kDetailsColumnNames.size() ? kDetailsColumnNames[index] : std::string_view{};
@@ -94,6 +104,10 @@ namespace luciole {
   inline std::string_view detailsColumnLabel(DetailsColumn column) {
     const auto index = static_cast<std::size_t>(column);
     return index < kDetailsColumnLabels.size() ? kDetailsColumnLabels[index] : std::string_view{};
+  }
+  constexpr std::string_view detailsColumnGlyph(DetailsColumn column) {
+    const auto index = static_cast<std::size_t>(column);
+    return index < kDetailsColumnGlyphs.size() ? kDetailsColumnGlyphs[index] : std::string_view{};
   }
   inline std::optional<DetailsColumn> detailsColumnFromName(std::string_view name) {
     for (const auto column : kDefaultDetailsColumnOrder) {
@@ -209,12 +223,29 @@ namespace luciole {
     const auto* const found = std::ranges::find(kColumnSortFields, field);
     return found == kColumnSortFields.end() ? "Unknown" : kDetailsColumnLabels[found - kColumnSortFields.begin()];
   }
+  constexpr std::string_view sortFieldGlyph(SortField field) {
+    if (field == SortField::Name) {
+      return "text-caption";
+    }
+    const auto* const found = std::ranges::find(kColumnSortFields, field);
+    return found == kColumnSortFields.end() ? std::string_view{}
+                                            : kDetailsColumnGlyphs[found - kColumnSortFields.begin()];
+  }
   struct SortOptions {
     SortField field = SortField::Name;
     bool descending = false;
     bool directoriesFirst = true;
     bool hiddenLast = false;
     bool operator==(const SortOptions&) const = default;
+  };
+
+  // A folder's own sort and view mode; an unset field follows the global default. The mode is List or Grid:
+  // column view is a window-wide mode.
+  struct FolderView {
+    std::optional<SortOptions> sort;
+    std::optional<ViewMode> mode;
+    bool empty() const { return !sort && !mode; }
+    bool operator==(const FolderView&) const = default;
   };
 
   struct FilterOptions {

@@ -1,5 +1,6 @@
 #include "browser/action_registry.h"
 #include "browser/selection_tools.h"
+#include "config/keybinds.h"
 #include "core/input/key_modifiers.h"
 #include "directory_fixture.h"
 #include "fs/archive_type.h"
@@ -205,6 +206,9 @@ namespace {
     );
     c.clipboardHasFiles = false;
     TEST_CHECK(!R::state(A::PasteFiles, c, request).enabled);
+    c.clipboardHasImage = true;
+    TEST_CHECK(R::state(A::PasteFiles, c, request).enabled);
+    c.clipboardHasImage = false;
     c.clipboardHasFiles = true;
     c.operationsBusy = true;
     TEST_CHECK(!R::state(A::PasteFiles, c, request).enabled);
@@ -552,6 +556,82 @@ namespace {
     ++context.context;
     TEST_CHECK(!R::state(A::OpenWith, context, request).enabled);
   }
+  void testAdministratorShortcut() {
+    using K = luciole::KeybindCommand;
+    for (const auto action : {A::OpenAdmin, A::OpenCurrentAdmin, A::LeaveAdmin}) {
+      TEST_CHECK(luciole::shortcutMatches(action, XKB_KEY_Return, KeyMod::Alt | KeyMod::Shift));
+      TEST_CHECK(!luciole::shortcutMatches(action, XKB_KEY_Return, 0));
+      TEST_CHECK(luciole::actionShortcutLabel(action) == "Alt+Shift+Enter");
+    }
+    auto rebound = luciole::KeybindConfig{};
+    luciole::setKeybindChord(rebound, K::AdministratorAccess, 0, luciole::parseKeybindChord("F6"));
+    luciole::setActiveKeybinds(rebound);
+    for (const auto action : {A::OpenAdmin, A::OpenCurrentAdmin, A::LeaveAdmin}) {
+      TEST_CHECK(luciole::shortcutMatches(action, XKB_KEY_F6, 0));
+      TEST_CHECK(!luciole::shortcutMatches(action, XKB_KEY_Return, KeyMod::Alt | KeyMod::Shift));
+      TEST_CHECK(luciole::actionShortcutLabel(action) == "F6");
+    }
+    luciole::setKeybindChord(rebound, K::AdministratorAccess, 0, std::nullopt);
+    luciole::setActiveKeybinds(rebound);
+    TEST_CHECK(luciole::actionShortcutLabel(A::OpenAdmin).empty());
+    luciole::setActiveKeybinds(luciole::KeybindConfig{});
+  }
+
+  void testAdministratorActions() {
+    luciole::DirectoryModel model;
+    auto data = snapshot();
+    model.applySnapshot(data);
+    model.select(6);
+    luciole::ActionContext c{
+        .model = model, .context = 19, .query = {}, .pinned = {}, .clipboardAvailable = true, .clipboardHasFiles = true
+    };
+    auto request = R::capture(c);
+    TEST_CHECK(R::state(A::OpenAdmin, c, request).enabled);
+    TEST_CHECK(R::state(A::OpenCurrentAdmin, c, request).enabled);
+    TEST_CHECK(!R::state(A::LeaveAdmin, c, request).enabled);
+    c.chooser = true;
+    TEST_CHECK(!R::state(A::OpenAdmin, c, request).enabled);
+    c.chooser = false;
+    c.operationsBusy = true;
+    TEST_CHECK(!R::state(A::OpenAdmin, c, request).enabled);
+    c.operationsBusy = false;
+    model.select(1);
+    TEST_CHECK(!R::state(A::OpenAdmin, c, R::capture(c)).enabled);
+    model.select(6);
+    test::editEntries(data, [](auto& entries) { entries.back().symlink = true; });
+    ++data.generation;
+    model.applySnapshot(data);
+    TEST_CHECK(!R::state(A::OpenAdmin, c, R::capture(c)).enabled);
+    data.location = luciole::Location::fromUri("admin:///usr/share");
+    test::editEntries(data, [&](auto& entries) {
+      entries[0].place = data.location->child("alpha.txt");
+      entries[0].access.read = true;
+      entries[0].access.write = true;
+      entries[0].access.remove = true;
+      entries[0].access.rename = true;
+    });
+    ++data.generation;
+    model.applySnapshot(data);
+    model.select(1);
+    request = R::capture(c);
+    for (const auto action :
+         {A::CreateFolder, A::CreateFile, A::Rename, A::DeletePermanently, A::CopyFiles, A::CutFiles, A::PasteFiles,
+          A::LeaveAdmin}) {
+      TEST_CHECK(R::state(action, c, request).enabled);
+    }
+    TEST_CHECK(!R::state(A::OpenCurrentAdmin, c, request).enabled);
+    TEST_CHECK(!R::state(A::Trash, c, request).enabled);
+    c.operationsBusy = true;
+    TEST_CHECK(R::state(A::LeaveAdmin, c, request).enabled);
+    TEST_CHECK(!R::state(A::CreateFolder, c, request).enabled);
+    c.operationsBusy = false;
+    data.location = luciole::Location::fromUri("sftp://host/path");
+    ++data.generation;
+    model.applySnapshot(data);
+    TEST_CHECK(!R::state(A::OpenCurrentAdmin, c, R::capture(c)).enabled);
+    TEST_CHECK(!R::state(A::LeaveAdmin, c, R::capture(c)).enabled);
+  }
+
   void testArchiveActions() {
     luciole::DirectoryModel model;
     auto data = snapshot();
@@ -602,6 +682,56 @@ namespace {
     TEST_CHECK(!R::state(A::Compress, c, R::capture(c)).enabled);
     TEST_CHECK(R::openAction(c, R::capture(c)) == A::Open);
   }
+  void testBatchArchiveActions() {
+    luciole::DirectoryModel model;
+    auto data = snapshot();
+    test::editEntries(data, [](auto& entries) {
+      entries.push_back(entry(7, "one.zip"));
+      entries.push_back(entry(8, "two.tar"));
+    });
+    model.applySnapshot(data);
+    model.select(7);
+    model.select(8, luciole::SelectionMode::Toggle);
+    luciole::ActionContext context{.model = model, .context = 9, .query = {}, .pinned = {}};
+    const auto request = R::capture(context);
+    TEST_CHECK(request.targets.size() == 2);
+    TEST_CHECK(R::state(A::ExtractHere, context, request).enabled && R::state(A::ExtractTo, context, request).enabled);
+    TEST_CHECK(!R::state(A::BrowseArchive, context, request).enabled);
+    context.operationsBusy = true;
+    TEST_CHECK(!R::state(A::ExtractHere, context, request).enabled);
+    context.operationsBusy = false;
+    context.chooser = true;
+    TEST_CHECK(!R::state(A::ExtractTo, context, request).enabled);
+    context.chooser = false;
+    model.select(1, luciole::SelectionMode::Toggle);
+    TEST_CHECK(!R::state(A::ExtractHere, context, R::capture(context)).enabled);
+    model.select(1, luciole::SelectionMode::Toggle);
+    for (unsigned mode = 0; mode < 4; ++mode) {
+      auto invalid = data;
+      test::editEntries(invalid, [mode](auto& entries) {
+        auto& target = entries.back();
+        if (mode == 0) {
+          target.symlink = true;
+        }
+        if (mode == 1) {
+          target.access.read = false;
+        }
+        if (mode == 2) {
+          target.place = luciole::Location::fromUri("sftp://example.invalid/two.tar");
+        }
+        if (mode == 3) {
+          target.type = luciole::FileType::Directory;
+        }
+      });
+      ++invalid.generation;
+      model.applySnapshot(invalid);
+      TEST_CHECK(!R::state(A::ExtractTo, context, R::capture(context)).enabled);
+    }
+    model.applySnapshot(data);
+    model.clearSelection();
+    TEST_CHECK(!R::state(A::ExtractHere, context, R::capture(context)).enabled);
+  }
+
   void testSplitArchiveActions() {
     luciole::DirectoryModel model;
     auto data = snapshot();
@@ -692,9 +822,15 @@ namespace {
     for (const char* const name : {"a.tbz2", "a.tbz", "a.tzst", "a.txz"}) {
       TEST_CHECK(luciole::archiveFolderName(luciole::Location::fromPath(std::string("/tmp/") + name)) == "a");
     }
-    TEST_CHECK(!luciole::isSupportedArchive(luciole::Location::fromPath("/tmp/plain.bz2"), "application/x-bzip2"));
-    TEST_CHECK(!luciole::isSupportedArchive(luciole::Location::fromPath("/tmp/plain.zst"), "application/zstd"));
-    TEST_CHECK(!luciole::isSupportedArchive(luciole::Location::fromPath("/tmp/plain.xz"), "application/x-xz"));
+    for (const auto& [name, compression] :
+         {std::pair{"/tmp/plain.bz2", luciole::ArchiveCompression::Bzip2},
+          std::pair{"/tmp/plain.zst", luciole::ArchiveCompression::Zstd},
+          std::pair{"/tmp/plain.xz", luciole::ArchiveCompression::Xz}}) {
+      TEST_CHECK(
+          luciole::isSupportedArchive(luciole::Location::fromPath(name), {})
+          == luciole::archiveCompressionAvailable(compression)
+      );
+    }
   }
   void testSearchTrashActions() {
     luciole::DirectoryModel model;
@@ -834,6 +970,17 @@ namespace {
     c.pinned = [](const luciole::Location&) { return true; };
     TEST_CHECK(!R::state(A::Pin, c, folder).enabled && R::state(A::Unpin, c, folder).enabled);
     TEST_CHECK(!R::state(A::PinCurrent, c, folder).enabled && R::state(A::UnpinCurrent, c, folder).enabled);
+    auto networkFolder = folder;
+    networkFolder.folder = luciole::Location::network();
+    TEST_CHECK(
+        !R::state(A::PinCurrent, c, networkFolder).enabled && !R::state(A::UnpinCurrent, c, networkFolder).enabled
+    );
+    auto unpinned = c;
+    unpinned.pinned = [](const luciole::Location&) { return false; };
+    TEST_CHECK(
+        !R::state(A::PinCurrent, unpinned, networkFolder).enabled
+        && !R::state(A::UnpinCurrent, unpinned, networkFolder).enabled
+    );
     test::editEntries(data, [&](auto& entries) {
       for (auto& item : entries) {
         item.setIdentity(luciole::FileIdentity{"native", std::to_string(item.id)});
@@ -976,16 +1123,14 @@ namespace {
   }
   void testShortcuts() {
     for (const auto& definition : R::definitions()) {
-      TEST_CHECK(luciole::actionChord(definition.action).has_value() == !definition.shortcut.empty());
+      TEST_CHECK(luciole::actionShortcutLabel(definition.action).empty() == !definition.keybind);
     }
-    const auto chord = [](A action) { return luciole::actionChord(action).value_or(KeyChord{}); };
-    TEST_CHECK((chord(A::Settings) == KeyChord{XKB_KEY_comma, KeyMod::Ctrl}));
-    TEST_CHECK((chord(A::Back) == KeyChord{XKB_KEY_Left, KeyMod::Alt}));
-    TEST_CHECK((chord(A::Open) == KeyChord{XKB_KEY_Return, 0}));
-    TEST_CHECK((chord(A::QuickPreview) == KeyChord{XKB_KEY_space, 0}));
-    TEST_CHECK((chord(A::Properties) == KeyChord{XKB_KEY_Return, KeyMod::Alt}));
-    TEST_CHECK((chord(A::EditLocation) == KeyChord{XKB_KEY_l, KeyMod::Ctrl}));
-    TEST_CHECK((chord(A::CreateFolder) == KeyChord{XKB_KEY_n, KeyMod::Ctrl | KeyMod::Shift}));
+    TEST_CHECK(luciole::shortcutMatches(A::Settings, XKB_KEY_comma, KeyMod::Ctrl));
+    TEST_CHECK(luciole::shortcutMatches(A::Back, XKB_KEY_Left, KeyMod::Alt));
+    TEST_CHECK(luciole::shortcutMatches(A::Open, XKB_KEY_Return, 0));
+    TEST_CHECK(luciole::shortcutMatches(A::QuickPreview, XKB_KEY_space, 0));
+    TEST_CHECK(luciole::shortcutMatches(A::Properties, XKB_KEY_Return, KeyMod::Alt));
+    TEST_CHECK(luciole::shortcutMatches(A::EditLocation, XKB_KEY_l, KeyMod::Ctrl));
     TEST_CHECK(
         luciole::shortcutMatches(A::CreateFolder, XKB_KEY_N, KeyMod::Ctrl | KeyMod::Shift)
         && luciole::shortcutMatches(A::CreateFolder, XKB_KEY_n, KeyMod::Ctrl | KeyMod::Shift)
@@ -1007,15 +1152,48 @@ namespace {
     );
     TEST_CHECK(!luciole::shortcutAction({A::DeletePermanently, A::Trash}, XKB_KEY_Delete, KeyMod::Ctrl));
     TEST_CHECK(!luciole::shortcutAction({A::Back, A::Forward}, XKB_KEY_Left, 0));
+    // Actions follow the active keybind config.
+    {
+      auto rebind = luciole::KeybindConfig{};
+      luciole::setKeybindChord(rebind, luciole::KeybindCommand::Search, 0, luciole::parseKeybindChord("Ctrl+J"));
+      luciole::setKeybindChord(rebind, luciole::KeybindCommand::Search, 1, std::nullopt);
+      luciole::setActiveKeybinds(rebind);
+      TEST_CHECK(luciole::shortcutMatches(A::Search, XKB_KEY_j, KeyMod::Ctrl));
+      TEST_CHECK(!luciole::shortcutMatches(A::Search, XKB_KEY_f, KeyMod::Ctrl));
+      TEST_CHECK(luciole::actionShortcutLabel(A::Search) == "Ctrl+J");
+      luciole::setActiveKeybinds(luciole::KeybindConfig{});
+    }
+    TEST_CHECK(luciole::shortcutMatches(A::Search, XKB_KEY_f, KeyMod::Ctrl));
   }
+  void testClipboardShortcutBindings() {
+    using K = luciole::KeybindCommand;
+    TEST_CHECK(luciole::shortcutMatches(A::CopyTargetPath, XKB_KEY_c, KeyMod::Ctrl | KeyMod::Alt));
+    TEST_CHECK(luciole::shortcutMatches(A::CopyTargetUri, XKB_KEY_u, KeyMod::Ctrl | KeyMod::Alt));
+    TEST_CHECK(!luciole::shortcutMatches(A::CopyTargetPath, XKB_KEY_c, KeyMod::Ctrl));
+    auto rebound = luciole::KeybindConfig{};
+    luciole::setKeybindChord(rebound, K::CopyTargetPath, 0, luciole::parseKeybindChord("Alt+P"));
+    luciole::setKeybindChord(rebound, K::CopyTargetUri, 0, std::nullopt);
+    luciole::setActiveKeybinds(rebound);
+    TEST_CHECK(luciole::shortcutMatches(A::CopyTargetPath, XKB_KEY_p, KeyMod::Alt));
+    TEST_CHECK(!luciole::shortcutMatches(A::CopyTargetPath, XKB_KEY_c, KeyMod::Ctrl | KeyMod::Alt));
+    TEST_CHECK(luciole::actionShortcutLabel(A::CopyTargetPath) == "Alt+P");
+    TEST_CHECK(!luciole::shortcutMatches(A::CopyTargetUri, XKB_KEY_u, KeyMod::Ctrl | KeyMod::Alt));
+    TEST_CHECK(luciole::actionShortcutLabel(A::CopyTargetUri).empty());
+    luciole::setActiveKeybinds(luciole::KeybindConfig{});
+  }
+
 } // namespace
 int main() {
   try {
     testActionTable();
+    testAdministratorActions();
+    testAdministratorShortcut();
     testShortcuts();
+    testClipboardShortcutBindings();
     testPointerActivation();
     testTerminalActions();
     testArchiveActions();
+    testBatchArchiveActions();
     testSplitArchiveActions();
     testCompressedArchiveActions();
     testExecutionActions();

@@ -4,9 +4,12 @@
 #include "browser/action_registry.h"
 #include "fs/location.h"
 #include "model/directory_options.h"
+#include "model/toolbar_layout.h"
 #include "render/scene/node.h"
+#include "ui/controls/context_menu.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -107,6 +110,8 @@ public:
   virtual const luciole::BrowserSettings& settings() const = 0;
   // Applies changed settings to the page; `force` reapplies fields that did not change.
   virtual void applySettings(const luciole::BrowserSettings& settings, bool force) = 0;
+  // Switches the page's browser and every Miller column between recursive search and current-folder filtering.
+  virtual void setSearchRecursive(bool recursive) = 0;
   // True while the page is the focused pane of its window.
   virtual bool active() const = 0;
   // True while Settings or the archive browser covers the page.
@@ -131,6 +136,8 @@ public:
   virtual LayoutRect menuAnchor() const = 0;
   // The toolbar's parent folder button.
   virtual Node& upButton() = 0;
+  // True while the toolbar shows `item`.
+  virtual bool toolbarItemShown(luciole::ToolbarItem item) const = 0;
   // Syncs the page to its browser on the next frame.
   virtual void requestSync() = 0;
   // Last pointer position on the page surface.
@@ -145,8 +152,13 @@ public:
   virtual MillerView& millerView() = 0;
   virtual luciole::ViewMode viewMode() const = 0;
   virtual float gridIconSize() const = 0;
+  virtual float rowIconSize() const = 0;
   // Keeps the first visible item in view across the next layout change.
   virtual void captureViewAnchor() = 0;
+  // Shows `mode` without saving it anywhere.
+  virtual void showViewMode(luciole::ViewMode mode) = 0;
+  // The visible order changed: show the beginning of the new order.
+  virtual void sortChanged() = 0;
   // Cancels file pointer gestures, drops the view anchor and scrolls the file list to the top.
   virtual void resetFileView() = 0;
 
@@ -154,6 +166,10 @@ public:
   virtual void showPopup(
       std::unique_ptr<Flex> root, ContextMenuControl* menu, LayoutRect anchor, float width, float height, bool alignLeft
   ) = 0;
+  // Replaces the active popup with a context menu. Activating an entry closes it and calls `action` with the entry id
+  // on the next main loop iteration; dismissing it without activation drops the callback.
+  virtual void
+  showContextMenu(std::vector<ContextMenuControlEntry> entries, std::function<void(int)> action, LayoutRect anchor) = 0;
   // Shows `root` as a modal dialog centered on the window, with a drop shadow, and focuses its first control.
   // Its height follows its content, capped by the window. While it stays open its top edge stays put, so
   // switching to a shorter or taller page or tab only moves the bottom edge.
@@ -194,4 +210,14 @@ inline LayoutRect sceneRect(const Node& node) {
   float x = 0, y = 0;
   Node::absolutePosition(&node, x, y);
   return {x, y, node.width(), node.height()};
+}
+
+// Clears leading glyphs when context-menu icons are disabled; call before setEntries().
+inline void applyContextMenuIconPreference(std::vector<ContextMenuControlEntry>& entries, bool iconsEnabled) {
+  if (iconsEnabled) {
+    return;
+  }
+  for (auto& entry : entries) {
+    entry.glyph.clear();
+  }
 }

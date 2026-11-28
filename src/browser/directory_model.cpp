@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstring>
 #include <gio/gio.h>
 #include <limits>
@@ -56,6 +57,10 @@ bool luciole::DirectoryModel::applySnapshot(
     notify();
     return true;
   }
+  const auto focused = m_selection.focused;
+  const auto focusedRow = focused ? rowOf(*focused) : std::nullopt;
+  const auto focusedParent = focused ? treeParent(*focused) : std::nullopt;
+  const bool focusedSelected = focused && m_selection.selected.contains(*focused);
   m_preserveRootOrder = preserveRootOrder;
   m_treeParents = std::move(parents);
   m_alternateSortKeys.clear();
@@ -123,6 +128,20 @@ bool luciole::DirectoryModel::applySnapshot(
           entry.symlink || entry.type == FileType::Symlink || (!regular && entry.type != FileType::Unknown);
     }
   }
+  std::vector<EntryId> removalOrder;
+  if (sameLocation
+      && snapshot.status == DirectoryStatus::Ready
+      && focusedRow
+      && (slots.empty() || slots[sourceSlot(slots, snapshot.entries, *focused)] == kNoRow)) {
+    // Keep the previous visible order only for an actual removal, never a filter or an incomplete scan.
+    removalOrder.reserve(m_rows.size() - 1);
+    removalOrder.insert(
+        removalOrder.end(), m_rows.begin() + static_cast<std::ptrdiff_t>(*focusedRow + 1), m_rows.end()
+    );
+    for (auto index = *focusedRow; index > 0; --index) {
+      removalOrder.push_back(m_rows[index - 1]);
+    }
+  }
   m_presentations = std::move(presentations);
   keyText.shrink_to_fit();
   m_keyText = std::move(keyText);
@@ -130,6 +149,20 @@ bool luciole::DirectoryModel::applySnapshot(
   m_typeLabels = std::move(labels);
   m_snapshot = std::move(snapshot);
   rebuildProjection();
+  if (!removalOrder.empty()) {
+    const auto next = std::ranges::find_if(removalOrder, [&](EntryId id) {
+      // Retain failed/pending selected items; a collapsed tree must not select outside its old branch.
+      return visible(id)
+          && (m_selection.selected.empty() ? treeParent(id) == focusedParent : m_selection.selected.contains(id));
+    });
+    if (next != removalOrder.end()) {
+      m_selection.focused = *next;
+      if (focusedSelected && m_selection.selected.empty()) {
+        m_selection.selected.insert(*next);
+        m_selection.anchor = *next;
+      }
+    }
+  }
   notify();
   return true;
 }
@@ -403,6 +436,22 @@ void luciole::DirectoryModel::rebuildProjection(bool resort) {
     }
   }
   if (!m_treeParents.empty() || m_preserveRootOrder) {
+    // A match inside a filtered-out folder keeps its ancestors so the tree can still reach it.
+    if (!m_treeParents.empty()) {
+      std::unordered_set<EntryId> present(m_rows.begin(), m_rows.end());
+      std::vector<EntryId> rows;
+      rows.reserve(m_rows.size());
+      for (const auto id : m_rows) {
+        std::vector<EntryId> missing;
+        for (auto parent = treeParent(id); parent && missing.size() < 32 && present.insert(*parent).second;
+             parent = treeParent(*parent)) {
+          missing.push_back(*parent);
+        }
+        rows.insert(rows.end(), missing.rbegin(), missing.rend());
+        rows.push_back(id);
+      }
+      m_rows = std::move(rows);
+    }
     std::unordered_map<EntryId, std::vector<EntryId>> children;
     std::vector<EntryId> roots;
     for (const auto id : m_rows) {

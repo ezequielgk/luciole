@@ -1,5 +1,6 @@
 #include "config/settings.h"
 
+#include "config/keybinds.h"
 #include "config/toml_decoder.h"
 #include "fs/xdg_dirs.h"
 
@@ -13,6 +14,8 @@
 #include <optional>
 #include <print>
 #include <sstream>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <sys/stat.h>
 #include <system_error>
@@ -20,6 +23,7 @@
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace {
   using luciole::BrowserSettings;
@@ -37,6 +41,9 @@ namespace {
        {luciole::TypingMode::Typeahead, "typeahead"},
        {luciole::TypingMode::Filter, "filter"}}
   );
+  constexpr auto kDropActions = std::to_array<Named<luciole::DropAction>>(
+      {{luciole::DropAction::Menu, "menu"}, {luciole::DropAction::Copy, "copy"}, {luciole::DropAction::Move, "move"}}
+  );
   constexpr auto kSortFields = std::to_array<Named<luciole::SortField>>(
       {{luciole::SortField::Name, "name"},
        {luciole::SortField::Size, "size"},
@@ -51,6 +58,22 @@ namespace {
   );
   constexpr auto kViewModes = std::to_array<Named<luciole::ViewMode>>(
       {{luciole::ViewMode::List, "list"}, {luciole::ViewMode::Grid, "grid"}, {luciole::ViewMode::Miller, "miller"}}
+  );
+  // File pickers have no Columns view: it enters folders on selection, which choosing a folder needs.
+  constexpr auto kChooserViewModes =
+      std::to_array<Named<luciole::ViewMode>>({{luciole::ViewMode::List, "list"}, {luciole::ViewMode::Grid, "grid"}});
+  constexpr auto kChooserStartFolders = std::to_array<Named<luciole::ChooserStartFolder>>(
+      {{luciole::ChooserStartFolder::Home, "home"}, {luciole::ChooserStartFolder::Last, "last"}}
+  );
+  constexpr auto kColorSchemes = std::to_array<Named<luciole::ColorScheme>>(
+      {{luciole::ColorScheme::Auto, "auto"},
+       {luciole::ColorScheme::Dark, "dark"},
+       {luciole::ColorScheme::Light, "light"}}
+  );
+  constexpr auto kOperationsButtons = std::to_array<Named<luciole::OperationsButton>>(
+      {{luciole::OperationsButton::Always, "always"},
+       {luciole::OperationsButton::Busy, "busy"},
+       {luciole::OperationsButton::Never, "never"}}
   );
   constexpr auto kDensities = std::to_array<Named<luciole::ViewDensity>>(
       {{luciole::ViewDensity::Compact, "compact"}, {luciole::ViewDensity::Comfortable, "comfortable"}}
@@ -81,6 +104,8 @@ namespace {
     std::string_view expected;
   };
   template <> struct Rule<luciole::DetailsColumnOrder> {};
+  template <> struct Rule<luciole::ToolbarOrder> {};
+  template <> struct Rule<luciole::KeybindConfig> {};
 
   bool accepts(const Rule<std::string>& /*rule*/, const std::string& value) {
     return value.size() <= 4096 && !value.contains('\0') && value.find_first_of("\r\n") == std::string::npos;
@@ -90,6 +115,12 @@ namespace {
   bool accepts(const Rule<double>& rule, double value) { return value >= rule.minimum && value <= rule.maximum; }
   bool accepts(const Rule<luciole::DetailsColumnOrder>& /*rule*/, const luciole::DetailsColumnOrder& order) {
     return luciole::validDetailsColumnOrder(order);
+  }
+  bool accepts(const Rule<luciole::ToolbarOrder>& /*rule*/, const luciole::ToolbarOrder& order) {
+    return luciole::validToolbarOrder(order);
+  }
+  bool accepts(const Rule<luciole::KeybindConfig>& /*rule*/, const luciole::KeybindConfig& config) {
+    return luciole::keybindConfigValid(config);
   }
   template <class T>
     requires std::is_enum_v<T>
@@ -145,6 +176,59 @@ namespace {
     }
     return order;
   }
+  // Items the list leaves out follow it in their default order.
+  std::optional<luciole::ToolbarOrder> decode(const Rule<luciole::ToolbarOrder>& /*rule*/, const toml::node& node) {
+    const auto* items = node.as_array();
+    luciole::ToolbarOrder order{};
+    if (items == nullptr || items->empty() || items->size() > order.size()) {
+      return std::nullopt;
+    }
+    std::array<bool, luciole::kToolbarItemCount> seen{};
+    std::size_t index = 0;
+    for (const auto& entry : *items) {
+      const auto* name = entry.as_string();
+      const auto item = name ? luciole::toolbarItemFromName(name->get()) : std::nullopt;
+      if (!item || seen[static_cast<std::size_t>(*item)]) {
+        return std::nullopt;
+      }
+      seen[static_cast<std::size_t>(*item)] = true;
+      order[index++] = *item;
+    }
+    for (const auto item : luciole::kDefaultToolbarOrder) {
+      if (!seen[static_cast<std::size_t>(item)]) {
+        order[index++] = item;
+      }
+    }
+    return order;
+  }
+  std::optional<luciole::KeybindConfig>
+  decode(const Rule<luciole::KeybindConfig>& /*rule*/, const toml::node& node, const luciole::KeybindConfig& base) {
+    const auto* table = node.as_table();
+    if (table == nullptr) {
+      return std::nullopt;
+    }
+    luciole::KeybindConfig config = base;
+    for (const auto& [key, value] : *table) {
+      const auto command = luciole::keybindCommandFromKey(key.str());
+      const auto* chords = value.as_array();
+      if (!command || chords == nullptr || chords->size() > luciole::kMaxKeybindChords) {
+        return std::nullopt;
+      }
+      luciole::KeybindChords parsed{};
+      std::size_t index = 0;
+      for (const auto& item : *chords) {
+        const auto* spec = item.as_string();
+        const auto chord = spec != nullptr ? luciole::parseKeybindChord(spec->get()) : std::nullopt;
+        if (!chord) {
+          return std::nullopt;
+        }
+        parsed[index++] = *chord;
+      }
+      config.setChords(*command, parsed);
+    }
+    config.resolveFallbackDefaults();
+    return luciole::keybindConfigValid(config) ? std::optional(config) : std::nullopt;
+  }
   template <class T>
     requires std::is_enum_v<T>
   std::optional<T> decode(const Rule<T>& rule, const toml::node& node) {
@@ -161,6 +245,12 @@ namespace {
   std::string expected(const Rule<double>& rule) { return std::string(rule.expected); }
   std::string expected(const Rule<luciole::DetailsColumnOrder>& /*rule*/) {
     return "expected unique column names including 'type', 'size', and 'modified'; optional columns may be omitted";
+  }
+  std::string expected(const Rule<luciole::ToolbarOrder>& /*rule*/) {
+    return "expected unique toolbar item names; items left out follow in their default order";
+  }
+  std::string expected(const Rule<luciole::KeybindConfig>& /*rule*/) {
+    return "expected a table of command names with arrays of at most four shortcut strings";
   }
   template <class T>
     requires std::is_enum_v<T>
@@ -194,6 +284,40 @@ namespace {
     }
     table.insert(key, std::move(columns));
   }
+  void encode(
+      toml::table& table, std::string_view key, const Rule<luciole::ToolbarOrder>& /*rule*/,
+      const luciole::ToolbarOrder& order
+  ) {
+    toml::array items;
+    for (const auto item : order) {
+      items.push_back(luciole::toolbarItemName(item));
+    }
+    table.insert(key, std::move(items));
+  }
+  void encode(
+      toml::table& table, std::string_view key, const luciole::KeybindConfig& value,
+      const luciole::KeybindConfig& inherited
+  ) {
+    toml::table commands;
+    for (const auto scope : luciole::kKeybindScopes) {
+      for (const auto command : luciole::keybindCommands(scope)) {
+        if (value.storedChords(command) == inherited.storedChords(command)
+            && value.hasExplicitFallback(command) == inherited.hasExplicitFallback(command)) {
+          continue;
+        }
+        toml::array chords;
+        for (const auto& chord : value.storedChords(command)) {
+          if (chord) {
+            chords.push_back(luciole::keybindChordSpec(*chord));
+          }
+        }
+        commands.insert(luciole::keybindCommandKey(command), std::move(chords));
+      }
+    }
+    if (!commands.empty()) {
+      table.insert(key, std::move(commands));
+    }
+  }
   template <class T>
     requires std::is_enum_v<T>
   void encode(toml::table& table, std::string_view key, const Rule<T>& rule, T value) {
@@ -216,6 +340,13 @@ namespace {
   }
   template <int Minimum, int Maximum> bool between(int value) { return value >= Minimum && value <= Maximum; }
   template <std::size_t Index> bool columnWidth(int value) { return luciole::validDetailsColumnWidth(Index, value); }
+  // List and Columns icon sizes; 0 keeps the view's default size.
+  bool rowIconSize(int value) { return value == 0 || std::ranges::contains(luciole::kRowIconSizes, value); }
+  constexpr Rule<int> kRowIconSize{rowIconSize, "expected 0 or integer icon size 16, 20, 24, 28, 32, 40, 48, or 64"};
+  constexpr Rule<int> kGridIconSize{
+      [](int value) { return std::ranges::contains(luciole::kGridIconSizes, value); },
+      "expected integer icon size 32, 48, 64, 80, 96, 128, 160, 192, or 256"
+  };
 
   using P = luciole::BrowserPreference;
   using S = BrowserSettings;
@@ -225,6 +356,11 @@ namespace {
           P::ActivationMode, "activation_mode", [](S& s) -> auto& { return s.activationMode; }, {kActivationModes}
       ),
       describe(P::TypingMode, "typing_mode", [](S& s) -> auto& { return s.typingMode; }, {kTypingModes}),
+      describe(P::DropAction, "drop_action", [](S& s) -> auto& { return s.dropAction; }, {kDropActions}),
+      describe(
+          P::SingleClickLocationEdit, "single_click_location_edit",
+          [](S& s) -> auto& { return s.singleClickLocationEdit; }
+      ),
       describe(
           P::ConfirmPermanentDeletion, "confirm_permanent_deletion",
           [](S& s) -> auto& { return s.confirmPermanentDeletion; }
@@ -234,11 +370,28 @@ namespace {
       ),
       describe(P::SwitchToNewTab, "switch_to_new_tab", [](S& s) -> auto& { return s.switchToNewTab; }),
       describe(P::RestoreLastWindow, "restore_last_window", [](S& s) -> auto& { return s.restoreLastWindow; }),
+      describe(P::SingleWindow, "single_window", [](S& s) -> auto& { return s.singleWindow; }),
       describe(P::ShowHidden, "show_hidden", [](S& s) -> auto& { return s.showHidden; }),
       describe(P::ShowBackups, "show_backups", [](S& s) -> auto& { return s.showBackups; }),
       describe(P::AlwaysShowTabBar, "always_show_tab_bar", [](S& s) -> auto& { return s.alwaysShowTabBar; }),
       describe(P::AlwaysShowStatusBar, "always_show_status_bar", [](S& s) -> auto& { return s.alwaysShowStatusBar; }),
       describe(P::CompactMenus, "compact_menus", [](S& s) -> auto& { return s.compactMenus; }),
+      describe(P::ContextMenuIcons, "context_menu_icons", [](S& s) -> auto& { return s.contextMenuIcons; }),
+      describe(P::ShowCloseButtons, "show_close_buttons", [](S& s) -> auto& { return s.showCloseButtons; }),
+      describe(P::ShowSidebarButton, "show_sidebar_button", [](S& s) -> auto& { return s.showSidebarButton; }),
+      describe(P::ShowParentButton, "show_parent_button", [](S& s) -> auto& { return s.showParentButton; }),
+      describe(P::ShowNewFolderButton, "show_new_folder_button", [](S& s) -> auto& { return s.showNewFolderButton; }),
+      describe(P::ShowSortButton, "show_sort_button", [](S& s) -> auto& { return s.showSortButton; }),
+      describe(P::ShowViewSwitch, "show_view_switch", [](S& s) -> auto& { return s.showViewSwitch; }),
+      describe(
+          P::OperationsButton, "operations_button", [](S& s) -> auto& { return s.operationsButton; },
+          {kOperationsButtons}
+      ),
+      describe(P::ToolbarOrder, "toolbar_order", [](S& s) -> auto& { return s.toolbarOrder; }),
+      describe(P::ReduceAnimations, "reduce_animations", [](S& s) -> auto& { return s.reduceAnimations; }),
+      describe(P::UseSSD, "use_ssd", [](S& s) -> auto& { return s.useSSD; }),
+      describe(P::ShowFolderInTitle, "show_folder_in_title", [](S& s) -> auto& { return s.showFolderInTitle; }),
+      describe(P::ColorScheme, "color_scheme", [](S& s) -> auto& { return s.colorScheme; }, {kColorSchemes}),
       describe(
           P::BackgroundOpacity, "background_opacity", [](S& s) -> auto& { return s.backgroundOpacity; },
           {0.0, 1.0, "expected a number from 0 to 1"}
@@ -252,15 +405,15 @@ namespace {
       describe(P::DirectoriesFirst, "directories_first", [](S& s) -> auto& { return s.sort.directoriesFirst; }),
       describe(P::HiddenLast, "hidden_last", [](S& s) -> auto& { return s.sort.hiddenLast; }),
       describe(P::ViewMode, "view_mode", [](S& s) -> auto& { return s.viewMode; }, {kViewModes}),
+      describe(P::RememberFolderViews, "remember_folder_views", [](S& s) -> auto& { return s.rememberFolderViews; }),
       describe(
-          P::GridIconSize, "grid_icon_size", [](S& s) -> auto& { return s.gridIconSize; },
-          {[](int value) { return std::ranges::contains(luciole::kGridIconSizes, value); },
-           "expected integer icon size 32, 48, 64, 80, 96, 128, 160, 192, or 256"}
+          P::GridIconSize, "grid_icon_size", [](S& s) -> auto& { return s.gridIconSize; }, kGridIconSize
       ),
       describe(
-          P::ListIconSize, "list_icon_size", [](S& s) -> auto& { return s.listIconSize; },
-          {[](int value) { return value == 0 || std::ranges::contains(luciole::kListIconSizes, value); },
-           "expected 0 or integer icon size 16, 20, 24, 28, 32, 40, 48, or 64"}
+          P::ListIconSize, "list_icon_size", [](S& s) -> auto& { return s.listIconSize; }, kRowIconSize
+      ),
+      describe(
+          P::MillerIconSize, "miller_icon_size", [](S& s) -> auto& { return s.millerIconSize; }, kRowIconSize
       ),
       describe(P::Density, "density", [](S& s) -> auto& { return s.presentation.density; }, {kDensities}),
       describe(
@@ -286,6 +439,31 @@ namespace {
       describe(P::ExpandableFolders, "expandable_folders", [](S& s) -> auto& { return s.expandableFolders; }),
       describe(P::ShowPreview, "show_preview", [](S& s) -> auto& { return s.showPreview; }),
       describe(P::ChooserShowPreview, "chooser_show_preview", [](S& s) -> auto& { return s.chooserShowPreview; }),
+      describe(
+          P::ChooserStartFolder, "chooser_start_folder", [](S& s) -> auto& { return s.chooserStartFolder; },
+          {kChooserStartFolders}
+      ),
+      describe(P::ChooserSortBy, "chooser_sort_by", [](S& s) -> auto& { return s.chooserSort.field; }, {kSortFields}),
+      describe(
+          P::ChooserSortDescending, "chooser_sort_descending", [](S& s) -> auto& { return s.chooserSort.descending; }
+      ),
+      describe(
+          P::ChooserDirectoriesFirst, "chooser_directories_first",
+          [](S& s) -> auto& { return s.chooserSort.directoriesFirst; }
+      ),
+      describe(P::ChooserHiddenLast, "chooser_hidden_last", [](S& s) -> auto& { return s.chooserSort.hiddenLast; }),
+      describe(
+          P::ChooserViewMode, "chooser_view_mode", [](S& s) -> auto& { return s.chooserViewMode; }, {kChooserViewModes}
+      ),
+      describe(P::ChooserShowHidden, "chooser_show_hidden", [](S& s) -> auto& { return s.chooserShowHidden; }),
+      describe(
+          P::ChooserGridIconSize, "chooser_grid_icon_size", [](S& s) -> auto& { return s.chooserGridIconSize; },
+          kGridIconSize
+      ),
+      describe(
+          P::ChooserListIconSize, "chooser_list_icon_size", [](S& s) -> auto& { return s.chooserListIconSize; },
+          kRowIconSize
+      ),
       describe(
           P::PreviewWidth, "preview_width", [](S& s) -> auto& { return s.previewWidth; },
           {between<208, 800>, "expected integer preview width from 208 to 800"}
@@ -360,6 +538,7 @@ namespace {
           {between<16, 8192>, "expected an integer from 16 to 8192"}
       ),
       describe(P::TerminalCommand, "terminal_command", [](S& s) -> auto& { return s.terminalCommand; }),
+      describe(P::Keybinds, "keybinds", [](S& s) -> auto& { return s.keybinds; }),
   };
   constexpr std::size_t kPreferenceCount = std::tuple_size_v<decltype(kPreferences)>;
   static_assert(kPreferenceCount == std::to_underlying(luciole::BrowserPreferenceId::Count));
@@ -460,7 +639,7 @@ namespace {
 
   std::expected<Patch, luciole::ConfigIssues> parse(
       const std::filesystem::path& file, std::string_view text, UnknownSettings unknown = UnknownSettings::Reject,
-      toml::table* document = nullptr
+      toml::table* document = nullptr, const luciole::KeybindConfig* keybindBase = nullptr
   ) {
     auto table = luciole::parseToml(text, file);
     if (!table) {
@@ -497,7 +676,16 @@ namespace {
               return;
             }
             known = true;
-            if (const auto decoded = decode(descriptor.rule, value); decoded && accepts(descriptor.rule, *decoded)) {
+            const auto decoded = [&] {
+              if constexpr (
+                  std::same_as<typename std::remove_cvref_t<decltype(descriptor)>::Value, luciole::KeybindConfig>
+              ) {
+                return decode(descriptor.rule, value, keybindBase != nullptr ? *keybindBase : luciole::KeybindConfig{});
+              } else {
+                return decode(descriptor.rule, value);
+              }
+            }();
+            if (decoded && accepts(descriptor.rule, *decoded)) {
               std::get<index>(patch) = decoded;
             } else {
               decoder.issue(value, preferenceKey(descriptor), expected(descriptor.rule));
@@ -537,7 +725,7 @@ namespace {
     });
   }
 
-  std::string formatPatch(const Patch& patch, toml::table document) {
+  std::string formatPatch(const Patch& patch, toml::table document, const luciole::BrowserSettings& inherited) {
     toml::table browser;
     if (const auto* existing = document["browser"].as_table()) {
       browser = *existing;
@@ -546,7 +734,11 @@ namespace {
       const auto& descriptor = std::get<index>(kPreferences);
       browser.erase(descriptor.key);
       if (const auto& value = std::get<index>(patch)) {
-        encode(browser, descriptor.key, descriptor.rule, *value);
+        if constexpr (std::same_as<typename std::remove_cvref_t<decltype(descriptor)>::Value, luciole::KeybindConfig>) {
+          encode(browser, descriptor.key, *value, inherited.keybinds);
+        } else {
+          encode(browser, descriptor.key, descriptor.rule, *value);
+        }
       }
     });
     document.insert_or_assign("schema_version", luciole::kSchemaVersion);
@@ -587,22 +779,30 @@ template <class T> const T& luciole::preferenceValue(const BrowserSettings& sett
 
 template std::string& luciole::preferenceValue(BrowserSettings&, PreferenceKey<std::string>);
 template const std::string& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<std::string>);
+template luciole::KeybindConfig& luciole::preferenceValue(BrowserSettings&, PreferenceKey<KeybindConfig>);
+template const luciole::KeybindConfig& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<KeybindConfig>);
 template bool& luciole::preferenceValue(BrowserSettings&, PreferenceKey<bool>);
 template int& luciole::preferenceValue(BrowserSettings&, PreferenceKey<int>);
 template double& luciole::preferenceValue(BrowserSettings&, PreferenceKey<double>);
 template luciole::ActivationMode& luciole::preferenceValue(BrowserSettings&, PreferenceKey<ActivationMode>);
 template luciole::TypingMode& luciole::preferenceValue(BrowserSettings&, PreferenceKey<TypingMode>);
+template luciole::DropAction& luciole::preferenceValue(BrowserSettings&, PreferenceKey<DropAction>);
 template luciole::SortField& luciole::preferenceValue(BrowserSettings&, PreferenceKey<SortField>);
 template luciole::ViewMode& luciole::preferenceValue(BrowserSettings&, PreferenceKey<ViewMode>);
 template luciole::ViewDensity& luciole::preferenceValue(BrowserSettings&, PreferenceKey<ViewDensity>);
 template luciole::FilenameTruncation& luciole::preferenceValue(BrowserSettings&, PreferenceKey<FilenameTruncation>);
 template luciole::DetailsColumnOrder& luciole::preferenceValue(BrowserSettings&, PreferenceKey<DetailsColumnOrder>);
+template luciole::ToolbarOrder& luciole::preferenceValue(BrowserSettings&, PreferenceKey<ToolbarOrder>);
 template luciole::ThumbnailPolicy& luciole::preferenceValue(BrowserSettings&, PreferenceKey<ThumbnailPolicy>);
+template luciole::ChooserStartFolder& luciole::preferenceValue(BrowserSettings&, PreferenceKey<ChooserStartFolder>);
+template luciole::ColorScheme& luciole::preferenceValue(BrowserSettings&, PreferenceKey<ColorScheme>);
+template luciole::OperationsButton& luciole::preferenceValue(BrowserSettings&, PreferenceKey<OperationsButton>);
 template const bool& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<bool>);
 template const int& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<int>);
 template const double& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<double>);
 template const luciole::ActivationMode& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<ActivationMode>);
 template const luciole::TypingMode& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<TypingMode>);
+template const luciole::DropAction& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<DropAction>);
 template const luciole::SortField& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<SortField>);
 template const luciole::ViewMode& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<ViewMode>);
 template const luciole::ViewDensity& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<ViewDensity>);
@@ -610,8 +810,31 @@ template const luciole::FilenameTruncation&
 luciole::preferenceValue(const BrowserSettings&, PreferenceKey<FilenameTruncation>);
 template const luciole::DetailsColumnOrder&
 luciole::preferenceValue(const BrowserSettings&, PreferenceKey<DetailsColumnOrder>);
+template const luciole::ToolbarOrder& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<ToolbarOrder>);
 template const luciole::ThumbnailPolicy&
 luciole::preferenceValue(const BrowserSettings&, PreferenceKey<ThumbnailPolicy>);
+template const luciole::ChooserStartFolder&
+luciole::preferenceValue(const BrowserSettings&, PreferenceKey<ChooserStartFolder>);
+template const luciole::ColorScheme& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<ColorScheme>);
+template const luciole::OperationsButton&
+luciole::preferenceValue(const BrowserSettings&, PreferenceKey<OperationsButton>);
+
+std::string_view luciole::sortFieldName(SortField field) {
+  const auto* found = std::ranges::find(kSortFields, field, &Named<SortField>::value);
+  return found != kSortFields.end() ? found->name : std::string_view{};
+}
+std::optional<luciole::SortField> luciole::sortFieldFromName(std::string_view name) {
+  const auto* found = std::ranges::find(kSortFields, name, &Named<SortField>::name);
+  return found != kSortFields.end() ? std::optional(found->value) : std::nullopt;
+}
+std::string_view luciole::viewModeName(ViewMode mode) {
+  const auto* found = std::ranges::find(kViewModes, mode, &Named<ViewMode>::value);
+  return found != kViewModes.end() ? found->name : std::string_view{};
+}
+std::optional<luciole::ViewMode> luciole::viewModeFromName(std::string_view name) {
+  const auto* found = std::ranges::find(kViewModes, name, &Named<ViewMode>::name);
+  return found != kViewModes.end() ? std::optional(found->value) : std::nullopt;
+}
 
 std::vector<luciole::OverrideEdit> luciole::inheritAllPreferences() {
   std::vector<OverrideEdit> edits;
@@ -649,7 +872,9 @@ static luciole::SettingsResult loadLayers(const luciole::ConfigPaths& paths, boo
     if (!*text) {
       continue;
     }
-    auto parsed = parse(*file, **text, UnknownSettings::Warn);
+    auto parsed = parse(
+        *file, **text, UnknownSettings::Warn, nullptr, file == &paths.overrides ? &settings.browser.keybinds : nullptr
+    );
     if (!parsed) {
       auto& errors = parsed.error();
       issues.insert(issues.end(), std::make_move_iterator(errors.begin()), std::make_move_iterator(errors.end()));
@@ -708,6 +933,7 @@ luciole::AtomicWriteState luciole::ConfigService::saveOverrides(std::span<const 
     return AtomicWriteState::NotCommitted;
   }
   Settings candidate;
+  Settings inherited;
   const auto result = updateTextFileAtomic(
       m_paths.overrides,
       [&](const std::optional<std::string>& current) -> std::expected<std::optional<std::string>, std::string> {
@@ -730,9 +956,12 @@ luciole::AtomicWriteState luciole::ConfigService::saveOverrides(std::span<const 
             return std::unexpected("invalid base configuration");
           }
           applyPatch(candidate, *parsed);
+          applyPatch(inherited, *parsed);
         }
         toml::table document;
-        auto patch = parse(m_paths.overrides, current.value_or(""), UnknownSettings::Warn, &document);
+        auto patch = parse(
+            m_paths.overrides, current.value_or(""), UnknownSettings::Warn, &document, &inherited.browser.keybinds
+        );
         if (!patch) {
           m_issues = std::move(patch.error());
           return std::unexpected("invalid existing settings");
@@ -741,11 +970,17 @@ luciole::AtomicWriteState luciole::ConfigService::saveOverrides(std::span<const 
         for (const auto& edit : edits) {
           editPatch(*patch, edit);
         }
+        if (auto& keybinds = std::get<std::optional<KeybindConfig>>(*patch)) {
+          keybinds->resolveFallbackDefaults(&inherited.browser.keybinds);
+          if (!keybindConfigValid(*keybinds)) {
+            return std::unexpected("keybinding edits conflict with the current configuration");
+          }
+        }
         applyPatch(candidate, *patch);
         if (*patch == previous) {
           return std::nullopt;
         }
-        return formatPatch(*patch, std::move(document));
+        return formatPatch(*patch, std::move(document), inherited.browser);
       }
   );
   if (result.state != AtomicWriteState::NotCommitted) {

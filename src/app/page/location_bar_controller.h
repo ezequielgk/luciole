@@ -58,6 +58,8 @@ public:
   // Opens `target` from a breadcrumb and focuses the file list.
   void openBreadcrumb(const luciole::Location& target) { breadcrumbClick(target); }
   void openFilter(bool selectAll = true, bool preserveTextInput = false);
+  // Switches the search field between searching subfolders and filtering the current folder.
+  void toggleSearchScope();
   void clearCompletions();
   // Completes the edited location for a Tab press with `modifiers` that the window handles.
   bool completeOnTab(std::uint32_t modifiers);
@@ -67,7 +69,7 @@ public:
   // Pointer hooks in BrowserPage::pointer() for the page surface.
   // Ends a pending double click on movement and closes completions on a press outside them.
   void pointer(const PointerEvent& event, float x, float y);
-  // A second press on the current breadcrumb or the empty location bar starts editing.
+  // Starts editing on a second press on the current breadcrumb or empty bar, or a single press on either when enabled.
   bool press(const PointerEvent& event, float x, float y);
   // Keyboard hooks in BrowserPage::keyboard().
   // Any key press ends pending double clicks.
@@ -106,6 +108,9 @@ private:
     float x, y;
   };
 
+  void syncAdministrator();
+  Button* m_adminButton = nullptr;
+
   void requestCompletions(const std::string& text);
   void acceptCompletion(std::size_t index, bool navigate);
   bool completionKey(std::uint32_t key, std::uint32_t modifiers);
@@ -122,6 +127,7 @@ private:
   MenuController& m_menus;
   Input* m_location = nullptr;
   Input* m_filterInput = nullptr;
+  Button* m_scopeButton = nullptr;
   Flex* m_searchArea = nullptr;
   Flex* m_locationArea = nullptr;
   ScrollView* m_breadcrumbScroll = nullptr;

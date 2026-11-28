@@ -4,6 +4,7 @@
 #include "fs/location.h"
 #include "fs/trash_availability.h"
 #include "model/details_columns.h"
+#include "model/toolbar_layout.h"
 #include "render/scene/node.h"
 #include "ui/controls/context_menu.h"
 
@@ -46,17 +47,21 @@ public:
       LocationBarController& locationBar, ProgramController& programs
   );
 
-  // Shows `entries` on the popup; activating an entry closes the menu and then calls `action` with its id.
+  // Shows `entries` on the popup; activating an entry calls `action` with its id before closing the menu.
   void showContextMenu(
       std::vector<ContextMenuControlEntry> entries, std::function<void(int)> action, LayoutRect anchor,
       bool alignLeft = false, float preferredWidth = 264.0F
   );
   void openFileMenu(std::optional<luciole::EntryId> id, float x, float y);
   void openPlaceMenu(const luciole::Bookmark& bookmark, float x, float y);
+  // The menu of the separator line in front of Places row `before`.
+  void openSeparatorMenu(std::size_t before, float x, float y);
   void openColumnsMenu(const LayoutRect& anchor, std::optional<luciole::DetailsColumn> column = std::nullopt);
+  // Moves `item` along the toolbar, shows or hides toolbar buttons, and resets the order.
+  void openToolbarMenu(const LayoutRect& anchor, luciole::ToolbarItem item);
   void openBreadcrumbMenu(const luciole::Location& target, LayoutRect anchor);
   void openMenu();
-  void openSortMenu(std::optional<LayoutRect> anchor = std::nullopt, bool alignLeft = true);
+  void openSortMenu(std::optional<LayoutRect> anchor = std::nullopt);
   void openSelectionMenu();
   // Scrolls the highlighted row into view.
   void revealHighlight();
@@ -79,9 +84,12 @@ private:
   void showOpenInMenu(const luciole::ActionRequest& request);
   // Path and URI of the request's targets, or of its folder when `targets` is false.
   void showCopyLocationMenu(const luciole::ActionRequest& request, bool targets);
+  // Sort fields and order as radios, then the sort toggles.
+  std::vector<ContextMenuControlEntry> sortEntries(const luciole::ActionRequest& request) const;
+  // Shows `entries` of browser actions for `request`, after a Back row when `back` is set.
   void showActionMenu(
-      std::initializer_list<std::optional<luciole::BrowserAction>> actions, bool radio = false, bool back = false,
-      std::optional<LayoutRect> anchor = std::nullopt, bool alignLeft = true
+      std::vector<ContextMenuControlEntry> entries, const luciole::ActionRequest& request, bool back = false,
+      std::optional<LayoutRect> anchor = std::nullopt
   );
 
   PageContext& m_page;

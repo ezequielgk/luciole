@@ -114,7 +114,9 @@ namespace {
       GVariantBuilder options;
       g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
       g_variant_builder_add(&options, "{sv}", "accept_label", g_variant_new_string(text));
-      GVariant* parameters = g_variant_ref_sink(openFileParameters("/r", g_variant_builder_end(&options)));
+      GVariant* parameters = g_variant_ref_sink(
+          openFileParameters("/org/freedesktop/portal/desktop/request/1_1/label", g_variant_builder_end(&options))
+      );
       auto request = luciole::parseFileChooserRequest(luciole::FileChooserMode::Open, parameters);
       g_variant_unref(parameters);
       return request.acceptLabel;
@@ -122,6 +124,46 @@ namespace {
     TEST_CHECK(label("_Open") == "Open");
     TEST_CHECK(label("Save__as_x") == "Save_asx");
     TEST_CHECK(label("Plain") == "Plain");
+    GVariant* foreign = g_variant_ref_sink(openFileParameters("/org/freedesktop/portal/desktop", emptyOptions()));
+    bool rejected = false;
+    try {
+      luciole::parseFileChooserRequest(luciole::FileChooserMode::Open, foreign);
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    g_variant_unref(foreign);
+    TEST_CHECK(rejected);
+  }
+
+  // SaveFiles must name at least one file, and a name cut short at an embedded NUL must not reach the dialog.
+  void checkSaveFilesNames() {
+    const auto rejected = [](std::initializer_list<std::string_view> names) {
+      GVariantBuilder files;
+      g_variant_builder_init(&files, G_VARIANT_TYPE("aay"));
+      for (const auto name : names) {
+        g_variant_builder_add_value(
+            &files, g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, name.data(), name.size(), 1)
+        );
+      }
+      GVariantBuilder options;
+      g_variant_builder_init(&options, G_VARIANT_TYPE_VARDICT);
+      g_variant_builder_add(&options, "{sv}", "files", g_variant_builder_end(&files));
+      GVariant* parameters = g_variant_ref_sink(
+          openFileParameters("/org/freedesktop/portal/desktop/request/1_1/files", g_variant_builder_end(&options))
+      );
+      bool thrown = false;
+      try {
+        luciole::parseFileChooserRequest(luciole::FileChooserMode::SaveFiles, parameters);
+      } catch (const std::runtime_error&) {
+        thrown = true;
+      }
+      g_variant_unref(parameters);
+      return thrown;
+    };
+    using namespace std::string_view_literals;
+    TEST_CHECK(rejected({}));
+    TEST_CHECK(rejected({"a\0b\0"sv}));
+    TEST_CHECK(!rejected({"a.txt\0"sv}));
   }
 
   void run() {
@@ -129,6 +171,7 @@ namespace {
     using luciole::FileChooserRequest;
     using luciole::FilePattern;
     checkMnemonics();
+    checkSaveFilesNames();
 
     const luciole::GioPtr<GTestDBus> bus(g_test_dbus_new(G_TEST_DBUS_NONE));
     g_test_dbus_up(bus.get());
