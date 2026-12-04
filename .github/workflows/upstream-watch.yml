@@ -142,6 +142,21 @@ jobs:
           head_short="$(git rev-parse --short "$UPSTREAM_HEAD")"
           upstream_version="$(git show "$UPSTREAM_HEAD:VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
           local_version="$(tr -d '[:space:]' < VERSION)"
+          # Upstream publishes tagged releases now, so report the newest one and whether
+          # this fork already ships a binary build of it (tags look like v1.0.0-fork.1).
+          upstream_tag="$(git ls-remote --tags --refs "https://github.com/$UPSTREAM_REPO.git" 'v*' 2>/dev/null \
+            | sed 's#.*refs/tags/##' | sort -V | tail -n 1 || true)"
+          fork_tags="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
+            --jq '.[].tagName' 2>/dev/null || true)"
+          release_line="none"
+          if [[ -n "$upstream_tag" ]]; then
+            release_line="\`$upstream_tag\`"
+            if grep -qxE "v${upstream_tag#v}-fork\.[0-9]+" <<<"$fork_tags"; then
+              release_line+=" (fork binary published)"
+            else
+              release_line+=" (no fork binary yet)"
+            fi
+          fi
 
           # Newest 100 commits, oldest first, so the list reads like the history.
           mapfile -t commits < <(git rev-list --reverse "$UPSTREAM_HEAD" "^$BASE" "^$ORIGIN_HEAD")
@@ -164,6 +179,7 @@ jobs:
             echo "- Upstream head: [\`$head_short\`]($upstream_url/commit/$UPSTREAM_HEAD) $head_date"
             echo "- Upstream VERSION: \`${upstream_version:-unknown}\`"
             echo "- This fork VERSION: \`$local_version\`"
+            echo "- Upstream release: $release_line"
             echo "- Last notification: $previous"
             echo "- Threshold: every $NOTIFY_EVERY upstream commits"
             echo
