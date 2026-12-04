@@ -3,6 +3,7 @@
 #include "fs/background_job.h"
 #include "fs/gio_interop.h"
 #include "fs/posix_fd.h"
+#include "i18n/i18n.h"
 #include "operations/copy_receipt.h"
 #include "operations/creation_stage.h"
 #include "operations/history_mount.h"
@@ -35,7 +36,7 @@ namespace {
     auto current = child;
     while (current != parent) {
       if (names.size() == 64 || !current.parent() || !current.basename()) {
-        throwFileError(FileErrorKind::Unsupported, "History paths exceed the supported nesting depth.");
+        throwFileError(FileErrorKind::Unsupported, i18n::tr("jobs.history.too-deep"));
       }
       names.push_back(*current.basename());
       current = *current.parent();
@@ -71,7 +72,7 @@ namespace {
   ) {
     ph::check(token);
     if (!remaining || depth > 64) {
-      throwFileError(FileErrorKind::Unsupported, "Operation history exceeds its tree limit.");
+      throwFileError(FileErrorKind::Unsupported, i18n::tr("jobs.history.tree-limit"));
     }
     --remaining;
     const auto facts = transfer::info(parent, name);
@@ -85,7 +86,7 @@ namespace {
       }
       transfer::requireUnchanged(facts, statFd(fd.get()));
     } else if (!S_ISDIR(facts.st_mode) && !S_ISREG(facts.st_mode) && !S_ISLNK(facts.st_mode)) {
-      throwFileError(FileErrorKind::Unsupported, "Operation history does not support special files.");
+      throwFileError(FileErrorKind::Unsupported, i18n::tr("jobs.history.special-files"));
     }
     return result;
   }
@@ -185,7 +186,7 @@ namespace {
   std::map<std::string, std::string> directoryAttributes(const Location& location, const CancelToken& token) {
     const auto value = ph::info(location, token);
     if (readIsSymlink(value.get()) || g_file_info_get_file_type(value.get()) != G_FILE_TYPE_DIRECTORY) {
-      throwFileError(FileErrorKind::Changed, "An operation history containing folder changed.");
+      throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.parent-changed"));
     }
     std::map<std::string, std::string> result;
     for (const auto* name : {"id::file", "id::filesystem", "unix::mode", "unix::uid", "unix::gid"}) {
@@ -201,10 +202,10 @@ namespace {
     if (binding.native.valid()) {
       const auto current = checkedFd(::open(binding.location.nativePath()->c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
       if (!sameIdentity(statFd(current.get()), statFd(binding.native.get()))) {
-        throwFileError(FileErrorKind::Changed, "An operation history containing folder was replaced.");
+        throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.parent-replaced"));
       }
     } else if (directoryAttributes(binding.location, token) != binding.attributes) {
-      throwFileError(FileErrorKind::Changed, "An operation history containing folder changed.");
+      throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.parent-changed"));
     }
   }
   struct HistoryDirectoryFacts {
@@ -223,17 +224,17 @@ namespace {
       throwErrno(errno);
     }
     if (count > 1024 * 1024) {
-      throwFileError(FileErrorKind::Unsupported, "Folder attributes exceed the supported history metadata size.");
+      throwFileError(FileErrorKind::Unsupported, i18n::tr("jobs.history.attributes-too-large"));
     }
     if (count > 0) {
       std::vector<char> names(static_cast<std::size_t>(count));
       if (::flistxattr(fd.get(), names.data(), names.size()) != count) {
-        throwFileError(FileErrorKind::Changed, "Folder attributes changed.");
+        throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.attributes-changed"));
       }
       for (std::size_t offset = 0; offset < names.size();) {
         const auto length = ::strnlen(names.data() + offset, names.size() - offset);
         if (length == names.size() - offset) {
-          throwFileError(FileErrorKind::Changed, "Invalid folder attributes.");
+          throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.invalid-attributes"));
         }
         const std::string name(names.data() + offset, length);
         offset += length + 1;
@@ -245,12 +246,12 @@ namespace {
           throwErrno(errno);
         }
         if (size > 1024 * 1024) {
-          throwFileError(FileErrorKind::Unsupported, "A folder attribute exceeds the supported history metadata size.");
+          throwFileError(FileErrorKind::Unsupported, i18n::tr("jobs.history.attribute-too-large"));
         }
         auto& value = result->attributes[name];
         value.resize(static_cast<std::size_t>(size));
         if (::fgetxattr(fd.get(), name.c_str(), value.data(), value.size()) != size) {
-          throwFileError(FileErrorKind::Changed, "Folder attributes changed.");
+          throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.attributes-changed"));
         }
       }
     }
@@ -271,7 +272,7 @@ namespace {
   };
   void vacant(const Location& location, const CancelToken& token) {
     if (ph::info(location, token, true)) {
-      throwFileError(FileErrorKind::Exists, "The history destination name is occupied: " + location.uri());
+      throwFileError(FileErrorKind::Exists, i18n::tr("jobs.history.destination-occupied", "path", location.uri()));
     }
   }
   bool complete(const TransferResult& result) {
@@ -415,7 +416,7 @@ luciole::OperationHistory::replayLink(const Location& source, const Location& de
   try {
     const auto literal = transferLinkTarget(source, destination);
     if (!literal) {
-      throwFileError(FileErrorKind::Unsupported, "The symbolic link namespace is unavailable.");
+      throwFileError(FileErrorKind::Unsupported, i18n::tr("jobs.history.namespace-unavailable"));
     }
     ph::check(m_state->token);
     beforeTransfer(source, destination);
@@ -437,7 +438,7 @@ luciole::OperationHistory::replayLink(const Location& source, const Location& de
       placed = true;
       published(publication);
       if (!stage.clear()) {
-        throwFileError(FileErrorKind::Other, "Could not remove symbolic link staging.");
+        throwFileError(FileErrorKind::Other, i18n::tr("jobs.history.symlink-staging"));
       }
     } else {
       GError* error = nullptr;
@@ -450,7 +451,7 @@ luciole::OperationHistory::replayLink(const Location& source, const Location& de
       placed = true;
       const auto info = ph::info(destination, m_state->token);
       if (!readIsSymlink(info.get()) || g_strcmp0(g_file_info_get_symlink_target(info.get()), literal->c_str()) != 0) {
-        throwFileError(FileErrorKind::Changed, "The replayed symbolic link changed.");
+        throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.symlink-changed"));
       }
       published(prepareProvider(source, destination, destination));
     }
@@ -528,7 +529,7 @@ void luciole::OperationHistory::published(const std::shared_ptr<Publication>& pu
       const auto current = transfer::info(parent.get(), proof.name);
       if (S_ISDIR(native->st_mode)) {
         if (!sameRenamedRevision(*native, current, exchanged)) {
-          throwFileError(FileErrorKind::Changed, "A published folder changed during its rename.");
+          throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.published-changed"));
         }
       } else {
         m_state->revisions->renamed(*native, current, exchanged);
@@ -674,7 +675,7 @@ namespace {
           || native->st_mode != current.st_mode
           || native->st_uid != current.st_uid
           || native->st_gid != current.st_gid) {
-        throwFileError(FileErrorKind::Changed, "A history folder changed while its contents were updated.");
+        throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.folder-changed-updating"));
       }
       *native = current;
     } else {
@@ -682,14 +683,14 @@ namespace {
       const auto current = ph::info(location, token);
       for (auto& [name, expected] : facts.attributes) {
         if (!g_file_info_has_attribute(current.get(), name.c_str())) {
-          throwFileError(FileErrorKind::Changed, "Provider history metadata became unavailable.");
+          throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.provider-metadata-lost"));
         }
         const luciole::GString text(g_file_info_get_attribute_as_string(current.get(), name.c_str()));
         const std::string actual = text.get();
         if (name == "standard::size" || name == "etag::value" || name.starts_with("time::modified")) {
           expected = actual;
         } else if (expected != actual) {
-          throwFileError(FileErrorKind::Changed, "A provider history folder changed.");
+          throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.provider-folder-changed"));
         }
       }
     }
@@ -735,7 +736,7 @@ void luciole::OperationHistory::State::edit(const Location& location, std::optio
       break;
     }
     if (child == proof->children.end() || !child->directory()) {
-      throwFileError(FileErrorKind::Changed, "A recorded operation traverses an unknown folder.");
+      throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.unknown-folder"));
     }
     current = current.child(name);
     proof = &*child;
@@ -764,7 +765,7 @@ void luciole::OperationHistory::State::refreshDirty() {
     for (const auto& part : std::views::reverse(parts)) {
       auto child = std::ranges::find(proof->children, part, &Proof::name);
       if (child == proof->children.end()) {
-        throwFileError(FileErrorKind::Changed, "A recorded folder disappeared during an operation.");
+        throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.folder-disappeared"));
       }
       proof = &*child;
     }
@@ -784,7 +785,7 @@ void luciole::OperationHistory::State::validateAll(const CancelToken& cancel) co
 
 void luciole::OperationHistory::State::finish() {
   if (!pendingSources.empty()) {
-    throwFileError(FileErrorKind::Changed, "Some moved sources were not confirmed removed.");
+    throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.sources-unconfirmed"));
   }
   refreshDirty();
   std::erase_if(bindings, [&](const auto& binding) {
@@ -968,7 +969,7 @@ namespace {
     if ((restored.st_mode & 07777U) != (metadata.facts.st_mode & 07777U)
         || restored.st_uid != metadata.facts.st_uid
         || restored.st_gid != metadata.facts.st_gid) {
-      throwFileError(FileErrorKind::Changed, "The restored folder permissions or ownership could not be preserved.");
+      throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.ownership-lost"));
     }
   }
   bool exists(const Location& location, const CancelToken& token) { return ph::info(location, token, true) != nullptr; }
@@ -979,7 +980,7 @@ void luciole::OperationHistory::State::restoreContainer(const Location& location
   checkOwners(location);
   auto* proof = proofAt(location);
   if (!proof) {
-    throwFileError(FileErrorKind::Changed, "A restored source folder lost its history proof.");
+    throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.source-proof-lost"));
   }
   if (event.metadata) {
     restoreHistoryDirectoryFacts(location, *event.metadata, std::get<struct stat>(proof->facts));
@@ -992,7 +993,7 @@ void luciole::OperationHistory::State::restoreContainer(const Location& location
       throwErrno(errno);
     }
     if (!sameIdentity(*native, current)) {
-      throwFileError(FileErrorKind::Changed, "A restored source folder was replaced.");
+      throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.source-replaced"));
     }
     *native = current;
   } else {
@@ -1019,7 +1020,7 @@ luciole::OperationHistory::State::Reply luciole::OperationHistory::State::revers
   try {
     ph::check(cancel);
     if (version != generation) {
-      throwFileError(FileErrorKind::Changed, "This operation history record is stale.");
+      throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.stale"));
     }
     validateAll(cancel);
     OperationHistory next(action, cancel);
@@ -1076,13 +1077,13 @@ luciole::OperationHistory::State::Reply luciole::OperationHistory::State::revers
         reply.results.insert(reply.results.end(), results.begin(), results.end());
         if (!std::ranges::all_of(results, complete)) {
           throw FileErrorException(
-              results.front().error.value_or(FileError{FileErrorKind::Other, "Copy replay did not complete."})
+              results.front().error.value_or(FileError{FileErrorKind::Other, i18n::tr("jobs.history.copy-incomplete")})
           );
         }
         completed.fetch_add(1);
       }
       if (!next.m_state->collecting) {
-        throwFileError(FileErrorKind::Changed, "The replayed copies could not be verified for Undo.");
+        throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.copies-unverified"));
       }
       next.m_state->finish();
     } else {
@@ -1102,7 +1103,7 @@ luciole::OperationHistory::State::Reply luciole::OperationHistory::State::revers
             return other.event.kind == EventKind::Transfer && inside(task.to, other.from);
           });
           if (!vacated) {
-            throwFileError(FileErrorKind::Exists, "A Move history return name is occupied: " + task.to.uri());
+            throwFileError(FileErrorKind::Exists, i18n::tr("jobs.history.return-occupied", "path", task.to.uri()));
           }
         }
       }
@@ -1169,12 +1170,12 @@ luciole::OperationHistory::State::Reply luciole::OperationHistory::State::revers
               });
               reply.results.insert(reply.results.end(), results.begin(), results.end());
               if (!std::ranges::all_of(results, complete)) {
-                throw FileErrorException(
-                    results.front().error.value_or(FileError{FileErrorKind::Other, "Move replay did not complete."})
-                );
+                throw FileErrorException(results.front().error.value_or(
+                    FileError{FileErrorKind::Other, i18n::tr("jobs.history.move-incomplete")}
+                ));
               }
               if (!next.m_state->collecting) {
-                throwFileError(FileErrorKind::Changed, "The moved items could not supply inverse history.");
+                throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.no-inverse"));
               }
               if (task.event.directory) {
                 for (auto& other : tasks) {
@@ -1190,7 +1191,7 @@ luciole::OperationHistory::State::Reply luciole::OperationHistory::State::revers
           completed.fetch_add(1);
         }
         if (!progressed) {
-          throwFileError(FileErrorKind::Changed, "Move history folders could not be restored without conflicts.");
+          throwFileError(FileErrorKind::Changed, i18n::tr("jobs.history.move-conflicts"));
         }
       }
       for (const auto& [location, event] : std::views::reverse(created)) {

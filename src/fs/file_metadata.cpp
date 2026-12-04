@@ -1,6 +1,7 @@
 #include "fs/file_metadata.h"
 
 #include "fs/gio_interop.h"
+#include "i18n/i18n.h"
 
 #include <format>
 
@@ -30,25 +31,25 @@ std::optional<luciole::ChangeRevision> luciole::readChangeRevision(GFileInfo* in
 
 std::string luciole::fileTypeDescription(FileType type, bool symlink, InternedText contentType) {
   if (symlink || type == FileType::Symlink) {
-    return "Link";
+    return i18n::tr("properties.kind.link");
   }
   switch (type) {
   case FileType::Directory:
-    return "Folder";
+    return i18n::tr("properties.kind.folder");
   case FileType::Special:
-    return "Special";
+    return i18n::tr("properties.kind.special");
   case FileType::Shortcut:
-    return "Shortcut";
+    return i18n::tr("properties.kind.shortcut");
   case FileType::Mountable:
-    return "Mount";
+    return i18n::tr("properties.kind.mount");
   case FileType::Regular:
     if (contentType && !g_content_type_is_unknown(contentType->c_str())) {
       const GString description(g_content_type_get_description(contentType->c_str()));
       return description && *description ? description.get() : *contentType;
     }
-    return "File";
+    return i18n::tr("properties.kind.file");
   default:
-    return "Unknown";
+    return i18n::tr("common.unknown");
   }
 }
 

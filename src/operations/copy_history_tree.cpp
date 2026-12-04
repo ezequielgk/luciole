@@ -1,5 +1,7 @@
 #include "operations/copy_history_tree.h"
 
+#include "i18n/i18n.h"
+
 #include <algorithm>
 #include <string_view>
 #include <unordered_map>
@@ -7,11 +9,11 @@
 namespace {
   void check(const luciole::CancelToken& token) {
     if (token.cancelled()) {
-      luciole::throwFileError(luciole::FileErrorKind::Cancelled, "Transfer history capture cancelled.");
+      luciole::throwFileError(luciole::FileErrorKind::Cancelled, i18n::tr("transfer.history-tree.cancelled"));
     }
   }
   [[noreturn]] void changed() {
-    luciole::throwFileError(luciole::FileErrorKind::Changed, "Overlapping transfer results changed during the job.");
+    luciole::throwFileError(luciole::FileErrorKind::Changed, i18n::tr("transfer.history-tree.overlap-changed"));
   }
 } // namespace
 
@@ -141,7 +143,7 @@ void luciole::CopyHistoryTree::verify(
 ) {
   check(token);
   if (!remaining || depth > 64) {
-    throwFileError(FileErrorKind::Unsupported, "Combined transfer history exceeds its tree limit.");
+    throwFileError(FileErrorKind::Unsupported, i18n::tr("transfer.history-tree.limit-exceeded"));
   }
   --remaining;
   const auto current = transfer::info(parent, name);

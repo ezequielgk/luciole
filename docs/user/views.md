@@ -22,13 +22,17 @@ Your choices become defaults for new pages; existing tabs and panes keep their o
 
 `Ctrl`+wheel, `Ctrl+Plus` and `Ctrl+Minus` change the icon size in every view. `Ctrl+0` resets it. Each view keeps its own size.
 
+Grid filenames wrap to two lines. Tiles grow vertically with the system font so filenames and enabled captions stay inside their selection and hover highlights.
+
 ## Browse in columns
 
 Selecting a folder reveals its child column; selecting another folder replaces that branch. Drag the dividers to resize columns.
 
 ![Columns view showing three folder levels](assets/views-columns.webp)
 
-`Right` or `Enter` moves into the selected folder with its first item selected. `Left`, `Backspace` or `Alt+Up` moves back to the parent column. **Settings → Views → Show Parent Folders** is on by default; turn it off to start at the current folder alone.
+`Right` or `Enter` moves into the selected folder with its first item selected. `Left`, `Backspace` or `Alt+Up` moves back to the parent column; in the first column it adds the parent folder's column in front. Back and Forward retrace the folders you opened, including ones opened by selecting them in a column. **Settings → Views → Show Parent Folders** is on by default: columns then start at the nearest folder in Places, such as Home, or at the drive it is on. Turn it off to start at the current folder alone. Columns keep their width; a short chain leaves empty space after the last column.
+
+The current folder is the deepest open column. The location bar and tab title show it, and New Folder, New File, Paste, Open Terminal Here, Copy Path and Pin go into it; the new item dialogs show its path under their title. Right-clicking the empty part of a column closes the columns after it, so its menu works on that column's folder.
 
 ## Sort items
 
@@ -36,14 +40,30 @@ List headers sort by their column. Grid uses the toolbar's **Sort** menu, and th
 
 Shown hidden items sort among visible ones by default. **Hidden Last**, in the **Sort** menu and Settings, puts them after the visible ones; **Folders First** then applies within each group.
 
+**Size** orders folders by the size of everything inside them, in every view. Luciole counts it in the background on local drives while **Calculate Folder Sizes** is on, and a folder still being counted sorts after the others until its size is known. Network folders and links to folders are not counted. With the setting off, folders are ordered by name instead. **Items** orders folders by how many items they hold; files have no count and come after the folders in both directions.
+
+## Group items
+
+Choose **Group By → Type** or **Date Modified** from the main menu or the folder background menu. The toolbar's **Sort** menu offers the same choices. **None**, the default, turns grouping off. Grouping works in List and Grid; each group has a Tertiary-colored label and a neutral separator. Groups cannot be collapsed or selected as a whole.
+
+Sorting still orders the files inside each group. Type groups use the same descriptions as the **Type** column, such as **PNG image** and **PDF document**. With **Folders First**, the folder group comes first; other type groups follow their labels alphabetically. Files awaiting their type appear under **Loading Metadata** and move when details arrive.
+
+Date groups run from **Future**, **Today** and **Yesterday** through earlier this week, last week, earlier this month, last month and older files. Weeks begin on Monday, and days follow your local timezone. Missing dates appear last under **Unknown Date**. Date headings update across midnight while the folder stays open. Empty groups disappear when you filter.
+
+Expanded list folders keep their children in the parent's group. Columns view and file pickers keep their ordinary layout. Grouping follows the same defaults and optional per-folder saving as sorting.
+
 ## Choose list columns
 
-**Settings → List Columns** controls which columns show and their order. Extra columns include accessed and created time, owner, group, permissions and location. Missing metadata shows as unavailable.
+**Settings → List Columns** controls which columns show and their order. Extra columns include accessed and created time, owner, group, permissions, location and items. Missing metadata shows as unavailable.
 
-Folders show their recursive size in the **Size** column, computed in the background for visible rows. The cell stays blank until the calculation finishes, and `≥` marks a partial result. Network folders stay blank.
+Folders show their recursive size in the **Size** column, computed in the background for visible rows. The cell stays blank until the calculation finishes, and `≥` marks a partial result. Network folders stay blank. **Calculate Folder Sizes** in Settings turns this off. **Folder Size Limit**, below it, sets how many items are counted per folder, here and in the preview; larger folders show a partial size. **No Limit** always gives the exact size but costs more CPU on very large folders.
+
+The **Items** column shows how many items each folder directly holds, counting what opening the folder would list: hidden and backup files count only while they are shown. Luciole reads only the names inside each folder, so counts are quick and fill in apart from sizes, whether or not **Calculate Folder Sizes** is on. Files, links to folders and network folders leave the cell blank.
 
 > [!NOTE]
 > In large folders, names can appear before details. **Reading…** means a value is still loading; **Unknown** means it could not be read.
+
+Files show icons based on their names while details and thumbnails load, including video icons for recognized video filenames. Files without a recognized type show a generic file icon. The icon can change when Luciole reads the actual file type; theme artwork also loads asynchronously.
 
 ## Select items
 
@@ -56,13 +76,13 @@ Click an entry to select it, `Ctrl`+click to toggle it and `Shift`+click to sele
 | Select by pattern | `Ctrl+S` |
 | Clear selection | `Escape` |
 
-In lists, an unselected entry is its icon and the whole Name column; in grids, it is its icon and name. A drag can start from the rest of its row or tile, such as the detail columns or tile padding. A selected entry can be dragged from anywhere in its highlight.
+In List and Column views, an entry is its whole row except a narrow strip at each side of the list or column. In grids, an entry is its whole tile except the tile's padding. An area drag can always start from those strips, from tile padding or below the last item.
 
 Opening uses double-click by default. **Settings → General** offers single-click opening. Supported local archives open in the archive browser; see [archives](archives.md). **Open With** and default applications are in [opening files](opening-files.md).
 
 ## Remember a view per folder
 
-Turn on **Settings → Views → Remember View and Sort per Folder** so the sort menu, list headers and the Grid/List choice change only the current folder. The folder keeps them in every tab and window and across restarts, so Downloads can sort by **Created** while everything else sorts by name.
+Turn on **Settings → Views → Remember View and Sort per Folder** so sorting, grouping and the Grid/List choice change only the current folder. The folder keeps them in every tab and window and across restarts, so Downloads can group by **Date Modified** while everything else stays ungrouped.
 
 Folders you never changed follow the defaults. Choose **Use Default View for This Folder**, at the end of the **Sort** menu, to remove its own settings.
 
@@ -71,6 +91,10 @@ A renamed or moved folder starts from the defaults. While Columns is on, folders
 ## Shorten long filenames
 
 Overflowing names are shortened in the middle by default, keeping the beginning and ending visible. **Settings → Views → Long Filenames** also offers **Shorten at the End**, applied to open panes at once. Grid wraps names over two lines first.
+
+## Format dates and times
+
+File dates default to ISO 24-hour (`2026-12-03 19:34`). **Settings → Views → Date Format** also offers **Friendly** (`Today, 05:05`, `Yesterday, 19:34`, `Nov 10, 07:15`, `Aug 9, 2025`) and **Relative** (`5 minutes ago`, `Yesterday`, `3 weeks ago`) for List columns, Grid captions and archives, refreshing visible rows once a minute while open. **Settings → Views → Time Format** switches between **24-Hour** and **12-Hour** clocks everywhere timestamps appear; tooltips, Properties, Preview and transfer conflict dialogs keep exact dates so hovering or inspecting a file always shows the exact timestamp.
 
 ## Show custom folder icons
 

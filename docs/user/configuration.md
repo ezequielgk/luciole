@@ -27,8 +27,10 @@ preview_width = 320
 activation_mode = "double_click"
 typing_mode = "search"
 drop_action = "menu"
+browse_archives = true
 switch_to_new_tab = true
 confirm_permanent_deletion = true
+confirm_drive_removal = true
 restore_last_window = false
 single_window = false
 compact_menus = true
@@ -38,6 +40,7 @@ show_folder_in_title = true
 background_opacity = 1.0
 corner_radius_scale = 1.0
 sort_by = "name"
+group_by = "none"
 directories_first = true
 hidden_last = false
 ```
@@ -54,7 +57,7 @@ Themes that declare `FollowsColorScheme=true` in their `index.theme` (Breeze, Te
 
 ## Browser preferences
 
-All keys belong in `[browser]`. Dimensions are logical pixels. View, zoom and sorting keys set the defaults for new pages; existing pages keep their state. Other keys apply to the whole application.
+All keys belong in `[browser]`. Dimensions are logical pixels. View, zoom, sorting and grouping keys set the defaults for new pages; existing pages keep their state. Other keys apply to the whole application.
 
 | Key | Default | Accepted values / meaning |
 | --- | --- | --- |
@@ -65,15 +68,19 @@ All keys belong in `[browser]`. Dimensions are logical pixels. View, zoom and so
 | `miller_icon_size` | `0` | Columns view icon size: `0` uses the density's size (`20` compact, `28` comfortable); otherwise the values of `list_icon_size` |
 | `density` | `"compact"` | `"compact"`, `"comfortable"` |
 | `filename_truncation` | `"middle"` | `"middle"` keeps both ends of long names; `"end"` keeps the beginning. Grid keeps two-line wrapping |
+| `date_format` | `"iso"` | `"iso"` (`2026-12-03 19:34`), `"friendly"` (`Today, 05:05`, `Yesterday, 19:34`, `Nov 10, 07:15`, `Aug 9, 2025`), or `"relative"` (`5 minutes ago`, `Yesterday`, `3 weeks ago`) in file lists, Grid captions and archives. Tooltips, Properties, Preview and transfer conflict dialogs keep exact dates |
+| `time_format` | `"24h"` | `"24h"` (`19:34`) or `"12h"` (`7:34 PM`) clock for file timestamps across views, tooltips, Properties, Preview and conflict dialogs |
 | `show_size_caption` | `false` | Size caption in Grid view |
 | `show_type_caption` | `false` | Type caption in Grid view |
 | `show_modified_caption` | `false` | Modified-time caption in Grid view |
 | `show_emblems` | `true` | File emblems |
+| `selection_gutters` | `true` | Keep visible gaps between adjacent selected tiles; disable for one connected selection block |
 | `show_hidden` | `false` | Hidden entries |
 | `show_backups` | `true` | Non-directory backup names ending in `~` |
 | `always_show_tab_bar` | `true` | Keep the tab bar visible with a single tab |
+| `center_tabs` | `false` | Group tabs in the middle of the tab bar instead of at its leading edge |
 | `always_show_status_bar` | `false` | Keep the status bar visible when idle, showing item count and free space |
-| `compact_menus` | `true` | Reduce context menu row height and padding without shrinking text |
+| `compact_menus` | `true` | Use shorter context menu rows with caption-size text; disabling adds padding and uses body-size text |
 | `context_menu_icons` | `true` | Show action icons at the start of context menu rows; disabling removes the icon column only |
 | `show_close_buttons` | `true` | Show close buttons on tabs, dialogs, panes, the preview and archives. Window controls, `Escape` and Close/Cancel still work when hidden |
 | `show_sidebar_button` | `true` | Show the sidebar button in the toolbar; the main menu and its shortcut still toggle the sidebar |
@@ -92,14 +99,18 @@ All keys belong in `[browser]`. Dimensions are logical pixels. View, zoom and so
 | `activation_mode` | `"double_click"` | `"single_click"`, `"double_click"` |
 | `typing_mode` | `"search"` | `"search"` searches filenames recursively; `"filter"` filters the current folder only; `"typeahead"` selects names |
 | `drop_action` | `"menu"` | Drop without a modifier: `"menu"` opens a menu at the pointer, `"copy"` copies, `"move"` moves. `Ctrl`, `Shift` and `Alt` take priority; Trash, items from Trash and non-native folders keep fixed behavior |
-| `single_click_location_edit` | `false` | Edit the path with a single click on the current breadcrumb or unused space instead of a double-click |
+| `always_show_full_path` | `false` | Show the current folder's absolute path or location URI in an editable field. Applies live |
+| `single_click_location_edit` | `false` | When breadcrumbs are shown, edit the path with a single click on the current breadcrumb or unused space |
+| `browse_archives` | `true` | Open browses supported archives in Luciole; `false` opens them in the default application. **Browse Archive** stays in the context menu |
 | `confirm_permanent_deletion` | `true` | Ask before permanently deleting, including `Shift+Delete` and selections in Trash; Empty Trash always asks |
+| `confirm_drive_removal` | `true` | Ask before Safely Remove, Eject or Unmount from the sidebar or its context menu |
 | `show_permanent_deletion` | `false` | Show Delete Permanently in context menus outside Trash; `Shift+Delete` and Trash actions work either way |
 | `switch_to_new_tab` | `true` | Switch to a folder opened in a new tab; disable to keep browsing the current tab |
 | `restore_last_window` | `false` | Reopen the tabs of the last closed window, once, in a new window or at startup without a location |
 | `single_window` | `false` | Keep one window: launches with a path and FileManager1 show-items requests open tabs in it, launches without a path raise it, New Window opens a tab, and tab-moving entries leave the menus |
 | `terminal_command` | `""` | Terminal command with optional arguments, for example `"foot"`; empty uses `$TERMINAL`, then automatic discovery. See [Opening files](opening-files.md) |
-| `sort_by` | `"name"` | `"name"`, `"type"`, `"size"`, `"modified"`, `"accessed"`, `"created"`, `"owner"`, `"group"`, `"permissions"`, `"location"` |
+| `sort_by` | `"name"` | `"name"`, `"type"`, `"size"`, `"modified"`, `"accessed"`, `"created"`, `"owner"`, `"group"`, `"permissions"`, `"location"`, `"items"` |
+| `group_by` | `"none"` | `"none"`, `"type"`, `"modified"`; List/Grid headings, with sorting inside each group. Follows optional per-folder saving; Columns and file pickers stay ungrouped |
 | `sort_descending` | `false` | Reverse sort direction |
 | `directories_first` | `true` | Group folders, and links to local folders, before files |
 | `hidden_last` | `false` | Sort shown hidden items after visible ones; `directories_first` applies within each group |
@@ -108,11 +119,16 @@ All keys belong in `[browser]`. Dimensions are logical pixels. View, zoom and so
 | `sidebar_tree` | `false` | Sidebar folder tree |
 | `show_drives` | `true` | Show drives, removable devices and network shares in the sidebar |
 | `show_network` | `true` | Show Network in the sidebar |
+| `show_recent` | `true` | Show Recent in the sidebar when the system can list recent files. See [Recent](recent.md) |
+| `remember_recent` | `true` | Add files opened or picked in Luciole to the shared recent files list |
 | `expandable_folders` | `false` | Expand folders within List view |
+| `calculate_folder_sizes` | `true` | Calculate folder sizes in the background for the List view Size column, sorting by Size and the preview's Contents row, and when Properties opens; `false` leaves them empty and Properties shows **Calculate** |
+| `folder_size_limit` | `1000000` | Items counted per folder for the Size column and preview while `calculate_folder_sizes` is on: `10000`, `100000`, `1000000`, `10000000`, or `0` for no limit. Larger folders show a partial size marked `≥` |
+| `disk_usage_limit` | `2000000` | Items one [Disk Usage](disk-usage.md) scan covers: `10000`, `100000`, `1000000`, `2000000`, `10000000`, or `0` for no limit. A larger folder shows a partial result, and every scanned item stays in memory while the view is open |
 | `show_preview` | `true` | Show the side preview when space permits |
 | `chooser_show_preview` | `false` | Show the side preview in file picker windows; toggling it there changes only this key |
 | `chooser_start_folder` | `"home"` | `"home"`, `"last"`: where a file picker opens when the application suggests no folder. `"last"` reopens the folder of the last accepted pick; a suggested folder always wins |
-| `chooser_view_mode` | `"list"` | `"list"`, `"grid"`; kept apart from `view_mode` |
+| `chooser_view_mode` | `"list"` | `"list"`, `"grid"`, `"miller"`; kept apart from `view_mode`. In Columns, a selected folder is what a folder picker returns and where a save goes |
 | `chooser_sort_by`, `chooser_sort_descending`, `chooser_directories_first`, `chooser_hidden_last` | as `sort_by` and its companions | Sorting of file picker windows, kept apart from the browser's |
 | `chooser_show_hidden` | `false` | Show hidden items in file picker windows |
 | `chooser_grid_icon_size`, `chooser_list_icon_size` | as `grid_icon_size`, `list_icon_size` | Zoom of file picker windows, kept apart from the browser's |
@@ -122,11 +138,11 @@ All keys belong in `[browser]`. Dimensions are logical pixels. View, zoom and so
 
 ### List columns
 
-Name is always present. Type, Size and Modified are visible by default; Accessed, Created, Owner, Group, Permissions and Location are hidden by default.
+Name is always present. Type, Size and Modified are visible by default; Accessed, Created, Owner, Group, Permissions, Location and Items are hidden by default.
 
-Visibility keys are `show_type_column`, `show_size_column`, `show_modified_column`, `show_accessed_column`, `show_created_column`, `show_owner_column`, `show_group_column`, `show_permissions_column` and `show_location_column`.
+Visibility keys are `show_type_column`, `show_size_column`, `show_modified_column`, `show_accessed_column`, `show_created_column`, `show_owner_column`, `show_group_column`, `show_permissions_column`, `show_location_column` and `show_items_column`.
 
-`column_order` lists unique column names. It must include `"type"`, `"size"` and `"modified"`; the optional names are `"accessed"`, `"created"`, `"owner"`, `"group"`, `"permissions"` and `"location"`, and omitted ones are appended in that order. Name is not an entry.
+`column_order` lists unique column names. It must include `"type"`, `"size"` and `"modified"`; the optional names are `"accessed"`, `"created"`, `"owner"`, `"group"`, `"permissions"`, `"location"` and `"items"`, and omitted ones are appended in that order. Name is not an entry.
 
 | Key | Default |
 | --- | --- |
@@ -140,6 +156,7 @@ Visibility keys are `show_type_column`, `show_size_column`, `show_modified_colum
 | `group_column_width` | `128` |
 | `permissions_column_width` | `112` |
 | `location_column_width` | `260` |
+| `items_column_width` | `96` |
 
 Name accepts `0` for automatic sizing or an integer from `160` through `16384`. Other widths accept integers from `64` through `2048`.
 
@@ -148,12 +165,16 @@ Name accepts `0` for automatic sizing or an integer from `160` through `16384`. 
 | Key | Default | Accepted values |
 | --- | --- | --- |
 | `thumbnail_policy` | `"local"` | `"never"`, `"local"`, `"all"` |
-| `thumbnail_max_file_mib` | `64` | Image/PDF source limit, integer `1` through `1024`; does not limit video or audio files |
+| `thumbnail_max_file_mib` | `64` | Thumbnail source limit, integer `1` through `1024`; does not limit video or audio files |
 | `thumbnail_cache_mib` | `1024` | Integer `16` through `8192`; bounds the whole shared cache, oldest thumbnails pruned first |
 
 `"local"` skips network shares and FUSE mounts without a local disk, such as rclone, sshfs and gocryptfs. To get thumbnails on mounted shares such as `/mnt/media`, choose **Settings → Thumbnails → Show Thumbnails → All Locations**. Locations without a filesystem path stay cache-only; Luciole never downloads whole remote files for thumbnails.
 
-The size limit applies to image and PDF sources only. There is no pixel limit: the decoder's memory, CPU time and output limits decide, which admits phone photos up to about 200 megapixels. With `ffmpegthumbnailer` installed, new video thumbnails get its filmstrip edges; without it they stay plain. Settings can inspect and clear the cache, and existing shared thumbnails are reused.
+The size limit applies to image and PDF sources only. There is no pixel limit: the decoder's memory, CPU time and output limits decide, which admits phone photos up to about 200 megapixels. A video with an embedded cover image, such as one downloaded with `yt-dlp --embed-thumbnail`, shows that cover instead of a frame from the video. With `ffmpegthumbnailer` installed, new video thumbnails get its filmstrip edges; without it they stay plain. Settings can inspect and clear the cache, and existing shared thumbnails are reused.
+
+## Language
+
+Luciole shows its text in the language named by `LC_ALL`, `LC_MESSAGES` or `LANG`, the first one set. Text without a translation in that language shows in English.
 
 ## Other writable data
 
@@ -162,7 +183,8 @@ The size limit applies to image and PDF sources only. There is no pixel limit: t
 - **Per-folder view and sort:** `$XDG_STATE_HOME/luciole/folder_views.toml`. Luciole keeps the 4096 most recently changed folders.
 - **Thumbnails:** the shared `$XDG_CACHE_HOME/thumbnails/` cache, default `~/.cache/thumbnails/`.
 - **Custom actions:** the [scripts directory](scripts.md).
-- **Palette:** an optional `colors.toml` beside the settings files, written by Noctalia's [Luciole template](https://docs.noctalia.dev/noctalia/templates/official/luciole/). See [Packaging](../../PACKAGING.md#configuration-and-writable-data) for ownership and installation.
+- **Recent files:** the shared `$XDG_DATA_HOME/recently-used.xbel`, default `~/.local/share/recently-used.xbel`. Luciole adds opened files and edits it when you remove or clear items. See [Recent](recent.md).
+- **Palette:** an optional `colors.toml` beside the settings files, written by Noctalia's template or by hand. See [Theming](theming.md) for setup and [Packaging](../../PACKAGING.md#configuration-and-writable-data) for ownership and installation.
 
 Pinned folders are shared with GTK applications and file dialogs, and Luciole refuses to edit a read-only or symlinked bookmarks file.
 

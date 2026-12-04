@@ -3,6 +3,7 @@
 #include "fs/background_job.h"
 #include "fs/gio_interop.h"
 #include "fs/ws_discovery_metadata.h"
+#include "i18n/i18n.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -190,9 +191,8 @@ namespace {
     if (sockets.empty()) {
       emit(
           {.finished = true,
-           .error = luciole::FileError{
-               luciole::FileErrorKind::Unsupported, "No multicast-capable network interface is available."
-           }}
+           .error =
+               luciole::FileError{luciole::FileErrorKind::Unsupported, i18n::tr("location.discovery.no-multicast")}}
       );
     }
     struct Pending {

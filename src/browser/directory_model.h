@@ -52,11 +52,28 @@ namespace luciole {
     std::size_t treeDepth(EntryId id) const;
     void setChangedCallback(std::function<void()> callback);
     void setMetadataRequestedCallback(std::function<void(std::size_t, EntryId, std::uint8_t)> callback);
+    // Sorting by Size orders folders by this total (the Size column's recursive size) instead of the folder entry's
+    // own size, which is only its directory record; nullopt while unknown, which sorts last like any unknown value.
+    using FolderSizeLookup = std::function<std::optional<std::uint64_t>(EntryId)>;
+    void setFolderSizeLookup(FolderSizeLookup lookup);
+    // Re-sorts after folder totals arrived or changed while sorting by Size.
+    void folderSizesChanged();
+    // Sorting by Items orders folders by how many items they directly hold; files hold none and sort last.
+    using FolderItemsLookup = std::function<std::optional<std::uint64_t>(EntryId)>;
+    void setFolderItemsLookup(FolderItemsLookup lookup);
+    // Re-sorts after item counts arrived or changed while sorting by Items.
+    void folderItemsChanged();
     bool metadataPending(std::span<const EntryId> ids, std::uint8_t details = 0) const;
     void requestDetails(EntryId id, std::uint8_t details) const;
     void setSort(SortOptions options);
+    void setGroupingEnabled(bool enabled);
+    void refreshGroupingDate();
+    Grouping grouping() const { return m_groupingEnabled && !m_preserveRootOrder ? m_sort.grouping : Grouping::None; }
+    const std::vector<std::size_t>& groupStarts() const { return m_groupStarts; }
+    std::string_view groupLabel(std::size_t group) const { return m_groupLabels.at(group); }
     void setFilter(FilterOptions options);
     void setEntryFilter(EntryFilter filter);
+    const EntryFilter& entryFilter() const { return m_entryFilter; }
     // At most one selected entry; bulk selection is refused.
     void setSingleSelection(bool single);
     bool singleSelection() const { return m_singleSelection; }
@@ -64,7 +81,11 @@ namespace luciole {
     const DirectorySnapshot& snapshot() const { return m_snapshot; }
     const std::vector<EntryId>& rows() const { return m_rows; }
     const DirectoryEntry* entry(EntryId id) const;
+    // Returns the entry only if its facts are already loaded, without requesting metadata.
+    const DirectoryEntry* knownEntry(EntryId id) const;
     std::optional<Location> location(EntryId id) const;
+    // The visible row of an ID, or nullopt when it is filtered out or absent.
+    std::optional<std::size_t> rowOf(EntryId id) const;
     bool visible(EntryId id) const { return rowOf(id).has_value(); }
     std::string_view typeLabel(EntryId id) const;
     const SortOptions& sort() const { return m_sort; }
@@ -106,13 +127,13 @@ namespace luciole {
     static std::size_t sourceSlot(const std::vector<std::uint32_t>& slots, const DirectoryEntries& entries, EntryId id);
 
     void prepareSortKeys();
+    void prepareGroups();
+    void projectGroups();
     void rebuildProjection(bool resort = true);
     void reconcileSelection();
     void notify() const;
     bool canSelect() const;
     std::optional<std::size_t> sourceOf(EntryId id) const;
-    // The visible row of an ID, or nullopt when it is filtered out or absent.
-    std::optional<std::size_t> rowOf(EntryId id) const;
     std::string_view filterText(std::size_t source) const;
     struct SortItem {
       EntryId id;
@@ -120,9 +141,11 @@ namespace luciole {
       bool directory; // A folder or a link to one, for Folders first.
       bool hidden;
       const Presentation* presentation;
-      const DirectoryEntry* entry;
+      // The value a numeric sort field compares, nullopt while unknown.
+      std::optional<std::uint64_t> number;
     };
-    bool less(const SortItem& left, const SortItem& right) const;
+    std::optional<std::uint64_t> sortNumber(EntryId id, const DirectoryEntry* known) const;
+    bool less(const SortItem& left, const SortItem& right, std::vector<std::string>& tieUris) const;
 
     DirectorySnapshot m_snapshot;
     SortOptions m_sort;
@@ -142,6 +165,17 @@ namespace luciole {
     std::vector<std::uint32_t> m_sortedSources;
     FilterOptions m_sortedFilter;
     std::vector<EntryId> m_rows;
+    struct Group {
+      std::string label, key;
+      int rank = 0;
+      bool unknown = false, folder = false;
+    };
+    std::vector<Group> m_groups;
+    std::vector<std::uint32_t> m_groupBySource;
+    std::vector<std::size_t> m_groupStarts;
+    std::vector<std::string> m_groupLabels;
+    std::int64_t m_groupingDay = 0;
+    bool m_groupingEnabled = true;
     std::unordered_map<EntryId, EntryId> m_treeParents;
     // Visible row of each source entry, kNoRow when filtered out.
     std::vector<std::uint32_t> m_rowBySource;
@@ -153,5 +187,7 @@ namespace luciole {
     EntryFilter m_entryFilter;
     std::function<void()> m_changed;
     std::function<void(std::size_t, EntryId, std::uint8_t)> m_requestMetadata;
+    FolderSizeLookup m_folderSizes;
+    FolderItemsLookup m_folderItems;
   };
 } // namespace luciole

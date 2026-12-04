@@ -1,6 +1,8 @@
 #pragma once
 
 #include "fs/directory_session.h"
+#include "model/directory_options.h"
+#include "model/metadata_role.h"
 #include "model/thumbnail_options.h"
 
 #include <memory>
@@ -15,6 +17,7 @@ namespace luciole {
     bool preview = true;
     // One line, eliding the middle: long paths keep both their root and the file name.
     bool singleLine = false;
+    MetadataRole role = MetadataRole::Other;
     bool operator==(const MetadataField&) const = default;
   };
   using MetadataFields = std::vector<MetadataField>;
@@ -26,7 +29,7 @@ namespace luciole {
     ~PreviewMetadataService();
     PreviewMetadataService(const PreviewMetadataService&) = delete;
     PreviewMetadataService& operator=(const PreviewMetadataService&) = delete;
-    void show(const DirectoryEntry& entry, ThumbnailOptions options);
+    void show(const DirectoryEntry& entry, ThumbnailOptions options, TimeFormat timeFormat = TimeFormat::Hour24);
     void clear();
     void setChangedCallback(std::function<void()> callback);
     const MetadataFields& fields() const;

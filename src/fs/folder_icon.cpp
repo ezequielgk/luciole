@@ -2,6 +2,7 @@
 
 #include "fs/custom_icons.h"
 #include "fs/gio_interop.h"
+#include "i18n/i18n.h"
 
 #include <cerrno>
 #include <memory>
@@ -47,7 +48,7 @@ namespace {
       return true; // Nothing stored there.
     }
     GError* removeError = nullptr;
-    if (!g_key_file_remove_key(file.get(), "Desktop Entry", "Icon", &removeError)) {
+    if (!g_key_file_remove_key(file.get(), "Desktop Entry", "Icon", &removeError)) { // check-i18n:ignore-line
       g_clear_error(&removeError);
       return true; // No Icon key stored.
     }
@@ -88,11 +89,11 @@ namespace {
     GError* loadError = nullptr;
     (void)g_key_file_load_from_file(file.get(), path.c_str(), G_KEY_FILE_KEEP_TRANSLATIONS, &loadError);
     g_clear_error(&loadError);
-    g_key_file_set_string(file.get(), "Desktop Entry", "Icon", iconName.c_str());
+    g_key_file_set_string(file.get(), "Desktop Entry", "Icon", iconName.c_str()); // check-i18n:ignore-line
     GError* saveError = nullptr;
     const bool saved = g_key_file_save_to_file(file.get(), path.c_str(), &saveError);
     if (!saved) {
-      error = saveError != nullptr ? saveError->message : "Could not write the folder's .directory file.";
+      error = saveError != nullptr ? saveError->message : i18n::tr("settings.folder-icon.write-failed");
     }
     g_clear_error(&saveError);
     return saved;
@@ -120,7 +121,7 @@ bool luciole::setFolderCustomIcon(const Location& folder, const std::string& ico
     const GString uri(g_filename_to_uri(iconName.c_str(), nullptr, &rawError));
     GErrorPtr uriError(rawError);
     if (!uri) {
-      error = uriError ? uriError->message : "Could not address the image file.";
+      error = uriError ? uriError->message : i18n::tr("settings.folder-icon.image-unaddressable");
       return false;
     }
     imageUri = uri.get();
@@ -174,7 +175,7 @@ bool luciole::setFolderCustomIcon(const Location& folder, const std::string& ico
   if (!metadataError.empty()) {
     error = metadataError;
   } else {
-    error = "Setting a folder icon is not supported here.";
+    error = i18n::tr("settings.folder-icon.not-supported");
   }
   return false;
 }

@@ -16,6 +16,10 @@ namespace luciole {
         std::function<std::uint32_t()> modifiers, std::function<bool()> focused
     );
     std::size_t itemCount() const override;
+    std::span<const std::size_t> sectionStarts() const override;
+    float sectionHeaderHeight() const override;
+    std::unique_ptr<Node> createSectionHeader() override;
+    void bindSectionHeader(Node& header, std::size_t section) override;
     std::string itemTooltip(std::size_t index) const override;
     [[nodiscard]] std::unique_ptr<Node> createTile() override;
     std::unique_ptr<Node> createDecoration() override;
@@ -31,7 +35,7 @@ namespace luciole {
     bool onBackgroundPointerPress() override;
     bool onAreaSelection(const std::vector<std::size_t>& indices) override;
     bool areaSelectionCurrent() const override;
-    bool itemHitTest(std::size_t index, float x, float y, float width, float height) const override;
+    bool itemHitTest(std::size_t, float x, float y, float width, float height) const override;
     void onActivate(std::size_t index) override;
     void onSecondaryActivate(std::size_t index, float x, float y) override;
     void onBackgroundSecondaryActivate(float x, float y) override;
@@ -53,6 +57,10 @@ namespace luciole {
     void setDetailsColumnOrder(DetailsColumnOrder order) { m_columnOrder = order; }
     void setColumnActive(bool active) { m_columnActive = active; }
     void setPathEntry(std::optional<EntryId> entry) { m_pathEntry = entry; }
+    void setRenamingEntry(std::optional<EntryId> entry) { m_renamingEntry = entry; }
+    // Scene bounds of `id`'s filename label when bound to a live tile. `singleLineHeight` bounds wrapped grid labels
+    // to their first line so an inline single-line editor stays aligned to the top baseline.
+    std::optional<LayoutRect> entryNameRect(EntryId id, float singleLineHeight = 0.0F) const;
 
   private:
     struct TileState {
@@ -67,6 +75,7 @@ namespace luciole {
     const ViewMode m_mode;
     bool m_columnActive = true;
     std::optional<EntryId> m_pathEntry;
+    std::optional<EntryId> m_renamingEntry;
     std::function<std::uint32_t()> m_modifiers;
     std::function<bool()> m_focused;
     std::function<bool(const Location&)> m_cut;

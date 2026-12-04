@@ -31,6 +31,10 @@ namespace {
   std::string localFile(std::uint64_t device, std::uint64_t inode) { return std::format("l{}:{}", device, inode); }
 } // namespace
 
+luciole::FileIdentity luciole::localFileIdentity(std::uint64_t device, std::uint64_t inode) {
+  return FileIdentity{.filesystem = localFilesystem(device), .file = localFile(device, inode)};
+}
+
 luciole::EntryPlace::EntryPlace(Location location)
     : m_location(std::make_shared<const Location>(std::move(location))) {}
 
@@ -69,8 +73,24 @@ void luciole::DirectoryEntry::setLinksToDirectory(bool leadsToFolder) {
     icon = shown;
   }
 }
+const luciole::Location* luciole::DirectoryEntry::recentTarget() const {
+  const auto* folder = place.folder();
+  return (folder ? folder->isRecent() : location().isRecent()) ? shortcutTarget() : nullptr;
+}
+luciole::DirectoryEntry luciole::DirectoryEntry::atRecentTarget() const {
+  const auto* target = recentTarget();
+  if (target == nullptr) {
+    throw std::logic_error("not a Recent item");
+  }
+  auto file = *this;
+  file.place = EntryPlace(*target);
+  file.name = target->basename().value_or(name);
+  file.setShortcutTarget(std::nullopt);
+  file.setParentDisplayName({});
+  return file;
+}
 luciole::Location luciole::DirectoryEntry::navigationLocation() const {
-  const auto* target = type == FileType::Shortcut ? shortcutTarget() : nullptr;
+  const auto* target = type == FileType::Shortcut ? shortcutTarget() : recentTarget();
   return target ? *target : location();
 }
 void luciole::DirectoryEntry::setShortcutTarget(std::optional<Location> target) {
@@ -88,7 +108,7 @@ std::optional<std::string> luciole::DirectoryEntry::etag() const {
 
 std::optional<luciole::FileIdentity> luciole::DirectoryEntry::identity() const {
   if (tags.identity) {
-    return FileIdentity{.filesystem = localFilesystem(tags.device), .file = localFile(tags.device, tags.inode)};
+    return localFileIdentity(tags.device, tags.inode);
   }
   return extra ? extra->identity : std::nullopt;
 }
@@ -235,6 +255,9 @@ struct luciole::DirectoryEntries::Storage {
           entry.icon = localLinkIcon();
         } else if (item.type == FileType::Directory) {
           entry.icon = localFolderIcon();
+        } else {
+          entry.icon = index < catalogue->iconIndices.size() ? catalogue->icons.at(catalogue->iconIndices[index])
+                                                             : localFileIcon();
         }
         entry.setLinksToDirectory(item.linksToDirectory);
         entry.metadataPending = true;

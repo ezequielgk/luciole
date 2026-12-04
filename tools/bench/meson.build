@@ -9,3 +9,13 @@ executable('luciole-transfer-bench',
   include_directories: src_inc,
   dependencies: [operations_dep, event_loop_dep, noctalia_ui_dep, gio],
 )
+executable('luciole-folder-totals-bench',
+  'folder_totals_bench.cpp',
+  include_directories: src_inc,
+  dependencies: [fs_dep, gio],
+)
+executable('luciole-disk-usage-bench',
+  'disk_usage_bench.cpp',
+  include_directories: src_inc,
+  dependencies: [fs_dep, gio],
+)

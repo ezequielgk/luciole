@@ -54,14 +54,15 @@ namespace {
        {luciole::SortField::Owner, "owner"},
        {luciole::SortField::Group, "group"},
        {luciole::SortField::Permissions, "permissions"},
-       {luciole::SortField::Location, "location"}}
+       {luciole::SortField::Location, "location"},
+       {luciole::SortField::Items, "items"}}
+  );
+  constexpr auto kGroupings = std::to_array<Named<luciole::Grouping>>(
+      {{luciole::Grouping::None, "none"}, {luciole::Grouping::Type, "type"}, {luciole::Grouping::Modified, "modified"}}
   );
   constexpr auto kViewModes = std::to_array<Named<luciole::ViewMode>>(
       {{luciole::ViewMode::List, "list"}, {luciole::ViewMode::Grid, "grid"}, {luciole::ViewMode::Miller, "miller"}}
   );
-  // File pickers have no Columns view: it enters folders on selection, which choosing a folder needs.
-  constexpr auto kChooserViewModes =
-      std::to_array<Named<luciole::ViewMode>>({{luciole::ViewMode::List, "list"}, {luciole::ViewMode::Grid, "grid"}});
   constexpr auto kChooserStartFolders = std::to_array<Named<luciole::ChooserStartFolder>>(
       {{luciole::ChooserStartFolder::Home, "home"}, {luciole::ChooserStartFolder::Last, "last"}}
   );
@@ -80,6 +81,14 @@ namespace {
   );
   constexpr auto kFilenameTruncations = std::to_array<Named<luciole::FilenameTruncation>>(
       {{luciole::FilenameTruncation::Middle, "middle"}, {luciole::FilenameTruncation::End, "end"}}
+  );
+  constexpr auto kDateFormats = std::to_array<Named<luciole::DateFormat>>(
+      {{luciole::DateFormat::Iso, "iso"},
+       {luciole::DateFormat::Friendly, "friendly"},
+       {luciole::DateFormat::Relative, "relative"}}
+  );
+  constexpr auto kTimeFormats = std::to_array<Named<luciole::TimeFormat>>(
+      {{luciole::TimeFormat::Hour24, "24h"}, {luciole::TimeFormat::Hour12, "12h"}}
   );
   constexpr auto kThumbnailPolicies = std::to_array<Named<luciole::ThumbnailPolicy>>(
       {{luciole::ThumbnailPolicy::Never, "never"},
@@ -357,14 +366,17 @@ namespace {
       ),
       describe(P::TypingMode, "typing_mode", [](S& s) -> auto& { return s.typingMode; }, {kTypingModes}),
       describe(P::DropAction, "drop_action", [](S& s) -> auto& { return s.dropAction; }, {kDropActions}),
+      describe(P::AlwaysShowFullPath, "always_show_full_path", [](S& s) -> auto& { return s.alwaysShowFullPath; }),
       describe(
           P::SingleClickLocationEdit, "single_click_location_edit",
           [](S& s) -> auto& { return s.singleClickLocationEdit; }
       ),
+      describe(P::BrowseArchives, "browse_archives", [](S& s) -> auto& { return s.browseArchives; }),
       describe(
           P::ConfirmPermanentDeletion, "confirm_permanent_deletion",
           [](S& s) -> auto& { return s.confirmPermanentDeletion; }
       ),
+      describe(P::ConfirmDriveRemoval, "confirm_drive_removal", [](S& s) -> auto& { return s.confirmDriveRemoval; }),
       describe(
           P::ShowPermanentDeletion, "show_permanent_deletion", [](S& s) -> auto& { return s.showPermanentDeletion; }
       ),
@@ -374,6 +386,7 @@ namespace {
       describe(P::ShowHidden, "show_hidden", [](S& s) -> auto& { return s.showHidden; }),
       describe(P::ShowBackups, "show_backups", [](S& s) -> auto& { return s.showBackups; }),
       describe(P::AlwaysShowTabBar, "always_show_tab_bar", [](S& s) -> auto& { return s.alwaysShowTabBar; }),
+      describe(P::CenterTabs, "center_tabs", [](S& s) -> auto& { return s.centerTabs; }),
       describe(P::AlwaysShowStatusBar, "always_show_status_bar", [](S& s) -> auto& { return s.alwaysShowStatusBar; }),
       describe(P::CompactMenus, "compact_menus", [](S& s) -> auto& { return s.compactMenus; }),
       describe(P::ContextMenuIcons, "context_menu_icons", [](S& s) -> auto& { return s.contextMenuIcons; }),
@@ -404,6 +417,7 @@ namespace {
       describe(P::SortDescending, "sort_descending", [](S& s) -> auto& { return s.sort.descending; }),
       describe(P::DirectoriesFirst, "directories_first", [](S& s) -> auto& { return s.sort.directoriesFirst; }),
       describe(P::HiddenLast, "hidden_last", [](S& s) -> auto& { return s.sort.hiddenLast; }),
+      describe(P::GroupBy, "group_by", [](S& s) -> auto& { return s.sort.grouping; }, {kGroupings}),
       describe(P::ViewMode, "view_mode", [](S& s) -> auto& { return s.viewMode; }, {kViewModes}),
       describe(P::RememberFolderViews, "remember_folder_views", [](S& s) -> auto& { return s.rememberFolderViews; }),
       describe(
@@ -420,6 +434,8 @@ namespace {
           P::FilenameTruncation, "filename_truncation", [](S& s) -> auto& { return s.presentation.filenameTruncation; },
           {kFilenameTruncations}
       ),
+      describe(P::DateFormat, "date_format", [](S& s) -> auto& { return s.presentation.dateFormat; }, {kDateFormats}),
+      describe(P::TimeFormat, "time_format", [](S& s) -> auto& { return s.presentation.timeFormat; }, {kTimeFormats}),
       describe(P::ShowSizeCaption, "show_size_caption", [](S& s) -> auto& { return s.presentation.captions.size; }),
       describe(P::ShowTypeCaption, "show_type_caption", [](S& s) -> auto& { return s.presentation.captions.type; }),
       describe(
@@ -427,6 +443,7 @@ namespace {
           [](S& s) -> auto& { return s.presentation.captions.modified; }
       ),
       describe(P::ShowEmblems, "show_emblems", [](S& s) -> auto& { return s.presentation.showEmblems; }),
+      describe(P::SelectionGutters, "selection_gutters", [](S& s) -> auto& { return s.presentation.selectionGutters; }),
       describe(
           P::SidebarWidth, "sidebar_width", [](S& s) -> auto& { return s.sidebarWidth; },
           {between<luciole::kMinSidebarWidth, luciole::kMaxSidebarWidth>,
@@ -436,7 +453,20 @@ namespace {
       describe(P::SidebarTree, "sidebar_tree", [](S& s) -> auto& { return s.sidebarTree; }),
       describe(P::ShowDrives, "show_drives", [](S& s) -> auto& { return s.showDrives; }),
       describe(P::ShowNetwork, "show_network", [](S& s) -> auto& { return s.showNetwork; }),
+      describe(P::ShowRecent, "show_recent", [](S& s) -> auto& { return s.showRecent; }),
+      describe(P::RememberRecent, "remember_recent", [](S& s) -> auto& { return s.rememberRecent; }),
       describe(P::ExpandableFolders, "expandable_folders", [](S& s) -> auto& { return s.expandableFolders; }),
+      describe(P::CalculateFolderSizes, "calculate_folder_sizes", [](S& s) -> auto& { return s.calculateFolderSizes; }),
+      describe(
+          P::FolderSizeLimit, "folder_size_limit", [](S& s) -> auto& { return s.folderSizeLimit; },
+          {[](int value) { return std::ranges::contains(luciole::kFolderSizeLimits, value); },
+           "expected 0 or 10000, 100000, 1000000, or 10000000"}
+      ),
+      describe(
+          P::DiskUsageLimit, "disk_usage_limit", [](S& s) -> auto& { return s.diskUsageLimit; },
+          {[](int value) { return std::ranges::contains(luciole::kDiskUsageLimits, value); },
+           "expected 0 or 10000, 100000, 1000000, 2000000, or 10000000"}
+      ),
       describe(P::ShowPreview, "show_preview", [](S& s) -> auto& { return s.showPreview; }),
       describe(P::ChooserShowPreview, "chooser_show_preview", [](S& s) -> auto& { return s.chooserShowPreview; }),
       describe(
@@ -452,9 +482,7 @@ namespace {
           [](S& s) -> auto& { return s.chooserSort.directoriesFirst; }
       ),
       describe(P::ChooserHiddenLast, "chooser_hidden_last", [](S& s) -> auto& { return s.chooserSort.hiddenLast; }),
-      describe(
-          P::ChooserViewMode, "chooser_view_mode", [](S& s) -> auto& { return s.chooserViewMode; }, {kChooserViewModes}
-      ),
+      describe(P::ChooserViewMode, "chooser_view_mode", [](S& s) -> auto& { return s.chooserViewMode; }, {kViewModes}),
       describe(P::ChooserShowHidden, "chooser_show_hidden", [](S& s) -> auto& { return s.chooserShowHidden; }),
       describe(
           P::ChooserGridIconSize, "chooser_grid_icon_size", [](S& s) -> auto& { return s.chooserGridIconSize; },
@@ -484,6 +512,7 @@ namespace {
           P::ShowPermissionsColumn, "show_permissions_column", [](S& s) -> auto& { return s.columns.permissions; }
       ),
       describe(P::ShowLocationColumn, "show_location_column", [](S& s) -> auto& { return s.columns.location; }),
+      describe(P::ShowItemsColumn, "show_items_column", [](S& s) -> auto& { return s.columns.items; }),
       describe(P::ColumnOrder, "column_order", [](S& s) -> auto& { return s.columnOrder; }),
       describe(
           P::NameColumnWidth, luciole::kDetailsColumnWidthKeys[0], [](S& s) -> auto& { return s.columnWidths[0]; },
@@ -524,6 +553,10 @@ namespace {
       describe(
           P::LocationColumnWidth, luciole::kDetailsColumnWidthKeys[9], [](S& s) -> auto& { return s.columnWidths[9]; },
           {columnWidth<9>, "expected an integer width from 64 to 2048"}
+      ),
+      describe(
+          P::ItemsColumnWidth, luciole::kDetailsColumnWidthKeys[10], [](S& s) -> auto& { return s.columnWidths[10]; },
+          {columnWidth<10>, "expected an integer width from 64 to 2048"}
       ),
       describe(
           P::ThumbnailPolicy, "thumbnail_policy", [](S& s) -> auto& { return s.thumbnails.policy; },
@@ -788,9 +821,12 @@ template luciole::ActivationMode& luciole::preferenceValue(BrowserSettings&, Pre
 template luciole::TypingMode& luciole::preferenceValue(BrowserSettings&, PreferenceKey<TypingMode>);
 template luciole::DropAction& luciole::preferenceValue(BrowserSettings&, PreferenceKey<DropAction>);
 template luciole::SortField& luciole::preferenceValue(BrowserSettings&, PreferenceKey<SortField>);
+template luciole::Grouping& luciole::preferenceValue(BrowserSettings&, PreferenceKey<Grouping>);
 template luciole::ViewMode& luciole::preferenceValue(BrowserSettings&, PreferenceKey<ViewMode>);
 template luciole::ViewDensity& luciole::preferenceValue(BrowserSettings&, PreferenceKey<ViewDensity>);
 template luciole::FilenameTruncation& luciole::preferenceValue(BrowserSettings&, PreferenceKey<FilenameTruncation>);
+template luciole::DateFormat& luciole::preferenceValue(BrowserSettings&, PreferenceKey<DateFormat>);
+template luciole::TimeFormat& luciole::preferenceValue(BrowserSettings&, PreferenceKey<TimeFormat>);
 template luciole::DetailsColumnOrder& luciole::preferenceValue(BrowserSettings&, PreferenceKey<DetailsColumnOrder>);
 template luciole::ToolbarOrder& luciole::preferenceValue(BrowserSettings&, PreferenceKey<ToolbarOrder>);
 template luciole::ThumbnailPolicy& luciole::preferenceValue(BrowserSettings&, PreferenceKey<ThumbnailPolicy>);
@@ -804,10 +840,13 @@ template const luciole::ActivationMode& luciole::preferenceValue(const BrowserSe
 template const luciole::TypingMode& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<TypingMode>);
 template const luciole::DropAction& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<DropAction>);
 template const luciole::SortField& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<SortField>);
+template const luciole::Grouping& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<Grouping>);
 template const luciole::ViewMode& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<ViewMode>);
 template const luciole::ViewDensity& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<ViewDensity>);
 template const luciole::FilenameTruncation&
 luciole::preferenceValue(const BrowserSettings&, PreferenceKey<FilenameTruncation>);
+template const luciole::DateFormat& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<DateFormat>);
+template const luciole::TimeFormat& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<TimeFormat>);
 template const luciole::DetailsColumnOrder&
 luciole::preferenceValue(const BrowserSettings&, PreferenceKey<DetailsColumnOrder>);
 template const luciole::ToolbarOrder& luciole::preferenceValue(const BrowserSettings&, PreferenceKey<ToolbarOrder>);
@@ -826,6 +865,14 @@ std::string_view luciole::sortFieldName(SortField field) {
 std::optional<luciole::SortField> luciole::sortFieldFromName(std::string_view name) {
   const auto* found = std::ranges::find(kSortFields, name, &Named<SortField>::name);
   return found != kSortFields.end() ? std::optional(found->value) : std::nullopt;
+}
+std::string_view luciole::groupingName(Grouping grouping) {
+  const auto* found = std::ranges::find(kGroupings, grouping, &Named<Grouping>::value);
+  return found != kGroupings.end() ? found->name : std::string_view{};
+}
+std::optional<luciole::Grouping> luciole::groupingFromName(std::string_view name) {
+  const auto* found = std::ranges::find(kGroupings, name, &Named<Grouping>::name);
+  return found != kGroupings.end() ? std::optional(found->value) : std::nullopt;
 }
 std::string_view luciole::viewModeName(ViewMode mode) {
   const auto* found = std::ranges::find(kViewModes, mode, &Named<ViewMode>::value);
@@ -934,9 +981,18 @@ luciole::AtomicWriteState luciole::ConfigService::saveOverrides(std::span<const 
   }
   Settings candidate;
   Settings inherited;
+  // A symlinked settings.toml (for example from dotfiles) is updated at its target, so the link survives. A read-only
+  // target, such as one in the Nix store, still fails the writer's ownership check.
+  std::error_code statusError, linkError;
+  const auto target = std::filesystem::is_symlink(std::filesystem::symlink_status(m_paths.overrides, statusError))
+      ? std::filesystem::canonical(m_paths.overrides, linkError)
+      : m_paths.overrides;
+  if (linkError) {
+    m_issues.push_back(ioIssue(m_paths.overrides, linkError.message()));
+    return AtomicWriteState::NotCommitted;
+  }
   const auto result = updateTextFileAtomic(
-      m_paths.overrides,
-      [&](const std::optional<std::string>& current) -> std::expected<std::optional<std::string>, std::string> {
+      target, [&](const std::optional<std::string>& current) -> std::expected<std::optional<std::string>, std::string> {
         std::error_code aliasError;
         if (std::filesystem::equivalent(m_paths.base, m_paths.overrides, aliasError)) {
           return std::unexpected("base configuration and GUI overrides refer to the same file");

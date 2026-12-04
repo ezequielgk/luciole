@@ -39,38 +39,44 @@ namespace {
       const luciole::GString upper(g_ascii_strup(name.get(), -1));
       format = upper.get();
     }
-    luciole::MetadataFields fields{{"Format", format}, {"Pixel size", std::format("{} × {} px", width, height)}};
+    // This process has no catalog: labels, orientations, color models and bit depth go out as keys or bare
+    // numbers, and imageFields() in metadata_probe.cpp translates them.
+    luciole::MetadataFields fields{
+        {"properties.image.format", format}, {"properties.image.pixel-size", std::format("{} × {} px", width, height)}
+    };
     const auto orientation = exifOrientation(bytes.data(), bytes.size());
     constexpr std::array<std::string_view, 9> orientations{
         "",
         "",
-        "Mirrored horizontally",
-        "180°",
-        "Mirrored vertically",
-        "Transposed",
-        "90° clockwise",
-        "Transverse",
-        "90° counterclockwise"
+        "properties.orientation.mirrored-h",
+        "properties.orientation.rotated-180",
+        "properties.orientation.mirrored-v",
+        "properties.orientation.transposed",
+        "properties.orientation.rotated-cw",
+        "properties.orientation.transverse",
+        "properties.orientation.rotated-ccw"
     };
     if (orientation != ImageOrientation::Normal) {
-      fields.push_back({"Orientation", std::string(orientations[static_cast<std::size_t>(orientation)])});
+      fields.push_back(
+          {"properties.image.orientation", std::string(orientations[static_cast<std::size_t>(orientation)])}
+      );
     }
     constexpr std::array<std::uint8_t, 8> png{137, 80, 78, 71, 13, 10, 26, 10};
     if (bytes.size() >= 33 && std::equal(png.begin(), png.end(), bytes.begin())) {
       const auto depth = bytes[24], color = bytes[25];
-      fields.push_back({"Bit depth", std::format("{}-bit", depth), false});
-      const char* model = color == 0 ? "Grayscale"
-          : color == 2               ? "RGB"
-          : color == 3               ? "Indexed"
-          : color == 4               ? "Grayscale + alpha"
-          : color == 6               ? "RGBA"
+      fields.push_back({"properties.image.bit-depth", std::to_string(depth), false});
+      const char* model = color == 0 ? "properties.image.grayscale"
+          : color == 2               ? "properties.image.rgb"
+          : color == 3               ? "properties.image.indexed"
+          : color == 4               ? "properties.image.grayscale-alpha"
+          : color == 6               ? "properties.image.rgba"
                                      : nullptr;
       if (model) {
-        fields.push_back({"Color", model, false});
+        fields.push_back({"properties.image.color", model, false});
       }
     }
     if (mime == "image/svg+xml-compressed") {
-      fields.push_back({"Compression", "Gzip", false});
+      fields.push_back({"properties.image.compression", "Gzip", false}); // check-i18n:ignore-line
     }
     return fields;
   }

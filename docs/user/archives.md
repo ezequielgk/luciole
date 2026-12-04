@@ -13,7 +13,7 @@ Symbolic links are stored as links with their original target text, not their co
 
 ## Browse an archive
 
-Double-click, press `Enter` or choose **Open** on a supported local archive, or choose **Browse Archive**. The read-only archive page shows:
+Double-click, press `Enter` or choose **Open** on a supported local archive, or choose **Browse Archive**. To open archives in your default application instead, turn off **Settings → General → Browse Archives in Luciole**, or set `browser.browse_archives = false`; **Browse Archive** stays in the context menu. The read-only archive page shows:
 
 - the name, format, compression, size and a contents summary
 - breadcrumbs for folders inside the archive
@@ -35,9 +35,9 @@ You can also drop one archive on a folder and choose **Extract Here** from the m
 
 For a nested archive, the default extraction destination is beside the original outer archive. **Extract Here** uses that folder too.
 
-Before extracting, Luciole checks that temporary storage and the destination have enough space. This is an estimate, so write errors are still reported. Archives that are unsafe or unsupported are refused with a message.
+Extraction uses a private hidden staging folder beside its destination and checks available space there. A small `/tmp` does not limit the size of the extracted output. Capacity checks are estimates, so write errors are still reported. Archives that are unsafe or unsupported are refused with a message.
 
-Temporary storage follows `TMPDIR`, including private per-user folders configured through pam_tmpdir. Ancestors above the temporary and destination folders can allow search access while hiding directory listings.
+Opening archive members, creating archives and provider scratch files still use temporary storage following `TMPDIR`, including private per-user folders configured through pam_tmpdir. Ancestors above the temporary and destination folders can allow search access while hiding directory listings.
 
 ## Supported inputs
 
@@ -45,7 +45,7 @@ Temporary storage follows `TMPDIR`, including private per-user folders configure
 |---|---|
 | ZIP, TAR, 7z, RAR | Depends on the archive capabilities available on your system |
 | Encrypted 7z | Needs a system 7-Zip executable |
-| Encrypted RAR | Not supported |
+| Encrypted RAR | Needs a system 7-Zip executable |
 | Split ZIP `name.zip.001`, `.002`, ... | Select `.001`, with all contiguous parts beside it |
 | Spanned `.z01` sets | Not supported; split-archive creation is not supported either |
 | `dump.sql.gz` (`.gz`, `.bz2`, `.xz`, `.zst` without `.tar`) | Browses and extracts as one file without the suffix; size is unknown until extracted |

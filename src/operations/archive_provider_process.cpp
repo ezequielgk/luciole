@@ -1,6 +1,7 @@
 #include "operations/archive_provider_process.h"
 
 #include "fs/gio_interop.h"
+#include "i18n/i18n.h"
 
 #include <algorithm>
 #include <array>
@@ -57,7 +58,7 @@ namespace {
         return; // Classify an early provider exit after reaping it.
       }
       if (count <= 0) {
-        systemError("Could not pass the archive password");
+        systemError(i18n::tr("archive.provider.password-pass-failed"));
       }
       bytes.remove_prefix(static_cast<std::size_t>(count));
     }
@@ -72,14 +73,14 @@ namespace {
           g_input_stream_read(stream, buffer.data(), buffer.size(), gioCancellable(work.cancel), nullptr);
       if (count < 0) {
         work.check();
-        throwFileError(FileErrorKind::Other, "Could not read the archive provider output.");
+        throwFileError(FileErrorKind::Other, i18n::tr("archive.provider.output-read-failed"));
       }
       if (count == 0) {
         return;
       }
       const auto bytes = static_cast<std::size_t>(count);
       if (bytes > maximum - total) {
-        throwFileError(FileErrorKind::Unsupported, "The archive provider output exceeds its limit.");
+        throwFileError(FileErrorKind::Unsupported, i18n::tr("archive.provider.output-limit"));
       }
       total += bytes;
       std::size_t offset = 0;
@@ -90,7 +91,7 @@ namespace {
           continue;
         }
         if (written <= 0) {
-          systemError("Could not write archive provider output");
+          systemError(i18n::tr("archive.provider.output-write-failed"));
         }
         offset += static_cast<std::size_t>(written);
       }
@@ -154,7 +155,7 @@ namespace {
     }
     work.check();
     if (!child.reaped) {
-      throwFileError(FileErrorKind::Other, "Could not wait for the archive provider.");
+      throwFileError(FileErrorKind::Other, i18n::tr("archive.provider.wait-failed"));
     }
   }
 } // namespace
@@ -165,7 +166,7 @@ int luciole::archive_work::runArchiveProvider(
 ) {
   work.check();
   if (::ftruncate(output, 0) != 0 || ::lseek(output, 0, SEEK_SET) < 0) {
-    systemError("Could not prepare private archive output");
+    systemError(i18n::tr("archive.provider.output-prepare-failed"));
   }
   Stage scratch;
   const GioPtr<GSubprocessLauncher> launcher(g_subprocess_launcher_new(
@@ -176,14 +177,14 @@ int luciole::archive_work::runArchiveProvider(
   g_subprocess_launcher_setenv(launcher.get(), "TMPDIR", scratch.path.c_str(), true);
   int sockets[2]{};
   if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) != 0) {
-    systemError("Could not create the archive password channel");
+    systemError(i18n::tr("archive.provider.password-channel-failed"));
   }
   const Fd sender(sockets[0]);
   g_subprocess_launcher_take_stdin_fd(launcher.get(), sockets[1]);
   const auto source = input.duplicateSingle();
   const int descriptor = ::fcntl(source.get(), F_DUPFD_CLOEXEC, 4);
   if (descriptor < 0) {
-    systemError("Could not pass the held archive source");
+    systemError(i18n::tr("archive.provider.source-pass-failed"));
   }
   g_subprocess_launcher_take_fd(launcher.get(), descriptor, 3);
   rlim_t seconds = RLIM_INFINITY;
@@ -195,7 +196,7 @@ int luciole::archive_work::runArchiveProvider(
   g_subprocess_launcher_set_child_setup(launcher.get(), childSetup, &limits, nullptr);
   Child child{GioPtr<GSubprocess>(g_subprocess_launcher_spawnv(launcher.get(), argv.data(), nullptr))};
   if (!child.process) {
-    throwFileError(FileErrorKind::Unavailable, "Could not start the archive provider.");
+    throwFileError(FileErrorKind::Unavailable, i18n::tr("archive.provider.start-failed"));
   }
   sendSecret(sender.get(), password, work);
   sendSecret(sender.get(), "\n", work);
@@ -204,9 +205,9 @@ int luciole::archive_work::runArchiveProvider(
   input.unchanged();
   if (g_subprocess_get_if_signaled(child.process.get())) {
     if (g_subprocess_get_term_sig(child.process.get()) == SIGXFSZ) {
-      throwFileError(FileErrorKind::Unsupported, "Archive data exceeds its expected size.");
+      throwFileError(FileErrorKind::Unsupported, i18n::tr("archive.provider.data-oversize"));
     }
-    throwFileError(FileErrorKind::Other, "The archive provider terminated before completing.");
+    throwFileError(FileErrorKind::Other, i18n::tr("archive.provider.terminated"));
   }
   const auto status = g_subprocess_get_exit_status(child.process.get());
   return status;

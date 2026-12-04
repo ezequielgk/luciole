@@ -8,10 +8,12 @@
 #include "config/view_preference_writer.h"
 #include "core/input/key_symbols.h"
 #include "cursor-shape-v1-client-protocol.h"
+#include "i18n/i18n.h"
 #include "platform/desktop_integration.h"
 #include "render/scene/input_area.h"
 #include "render/scene/input_dispatcher.h"
 #include "ui/browser/file_view.h"
+#include "ui/browser/file_view_metrics.h"
 #include "ui/builders.h"
 #include "ui/controls/separator.h"
 #include "ui/palette.h"
@@ -20,7 +22,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <format>
 #include <utility>
 #include <vector>
 
@@ -61,11 +62,11 @@ std::unique_ptr<Flex> DetailsHeaderController::buildHeader() {
   row->addChild(
       ui::button(
           {.out = &m_nameHeader,
-           .text = "Name",
+           .text = i18n::tr("common.name"),
            .controlHeight = Style::controlHeightSm,
            .contentAlign = ButtonContentAlign::Start,
            .variant = ButtonVariant::Ghost,
-           .tooltip = "Sort by name; click again to reverse",
+           .tooltip = i18n::tr("properties.column.sort-name-tooltip"),
            .paddingH = Style::spaceSm,
            .onClick = [this] { sortBy(luciole::SortField::Name); }}
       )
@@ -75,18 +76,19 @@ std::unique_ptr<Flex> DetailsHeaderController::buildHeader() {
     row->addChild(
         ui::button(
             {.out = &m_headers[index],
-             .text = std::string(luciole::detailsColumnLabel(column)),
+             .text = i18n::tr(luciole::detailsColumnLabelKey(column)),
              .controlHeight = Style::controlHeightSm,
              .contentAlign = ButtonContentAlign::Start,
              .variant = ButtonVariant::Ghost,
-             .tooltip = std::format("Sort by {}; click again to reverse", luciole::detailsColumnName(column)),
+             .tooltip =
+                 i18n::tr("properties.column.sort-tooltip", "column", i18n::tr(luciole::detailsColumnLabelKey(column))),
              .paddingH = Style::spaceSm,
              .onClick = [this, column] { sortBy(luciole::detailsColumnSort(column)); }}
         )
     );
   }
   return ui::column(
-      {.out = &m_listHeader, .align = FlexAlign::Stretch},
+      {.out = &m_listHeader, .align = FlexAlign::Stretch, .paddingH = luciole::fileListInset(false)},
       ui::row(
           {.align = FlexAlign::Center,
            .paddingV = Style::radiusMd,
@@ -428,7 +430,9 @@ bool DetailsHeaderController::layoutColumns(bool miller) {
   }
   m_detailsOffset = std::clamp(m_detailsOffset, 0.0F, std::max(0.0F, columns.contentWidth - viewport));
   m_listAdapter.setDetailsColumns(columns);
-  fileList->setHorizontalOverflow(list ? columns.contentWidth : 0.0F, list ? m_detailsOffset : 0.0F);
+  fileList->setHorizontalOverflow(
+      list ? columns.contentWidth + 2.0F * luciole::fileListInset(false) : 0.0F, list ? m_detailsOffset : 0.0F
+  );
   if (columnsChanged) {
     fileList->notifyDataChanged();
   }
@@ -623,12 +627,23 @@ void DetailsHeaderController::sortBy(luciole::SortField field) {
       : field == luciole::SortField::Group              ? Action::SortGroup
       : field == luciole::SortField::Permissions        ? Action::SortPermissions
       : field == luciole::SortField::Location           ? Action::SortLocation
+      : field == luciole::SortField::Items              ? Action::SortItems
 
-                                              : Action::SortModified;
+                                           : Action::SortModified;
   if (m_page.browser().model().sort().field == field) {
     m_page.dispatchAction(options.descending ? Action::Descending : Action::Ascending);
   } else {
     m_page.dispatchAction(action);
+  }
+}
+
+void DetailsHeaderController::revealNameColumn() {
+  if (m_page.viewMode() != luciole::ViewMode::List) {
+    return;
+  }
+  const float target = Style::rtl() ? std::max(0.0F, m_detailsColumns.contentWidth - m_viewport) : 0.0F;
+  if (m_detailsOffset != target) {
+    scrollDetails(target);
   }
 }
 

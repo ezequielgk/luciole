@@ -62,6 +62,7 @@ public:
   void openBreadcrumbMenu(const luciole::Location& target, LayoutRect anchor);
   void openMenu();
   void openSortMenu(std::optional<LayoutRect> anchor = std::nullopt);
+  void openGroupMenu();
   void openSelectionMenu();
   // Scrolls the highlighted row into view.
   void revealHighlight();
@@ -81,11 +82,17 @@ private:
   // The file menu of the empty area, or of the request's targets.
   std::vector<ContextMenuControlEntry> folderMenuEntries(const luciole::ActionRequest& request) const;
   std::vector<ContextMenuControlEntry> itemMenuEntries(const luciole::ActionRequest& request) const;
+  std::vector<ContextMenuControlEntry> recentItemMenuEntries(const luciole::ActionRequest& request) const;
+  void addRunEntries(
+      std::vector<ContextMenuControlEntry>& entries, const luciole::ActionRequest& request,
+      const luciole::DirectoryEntry& file
+  ) const;
   void showOpenInMenu(const luciole::ActionRequest& request);
   // Path and URI of the request's targets, or of its folder when `targets` is false.
   void showCopyLocationMenu(const luciole::ActionRequest& request, bool targets);
   // Sort fields and order as radios, then the sort toggles.
   std::vector<ContextMenuControlEntry> sortEntries(const luciole::ActionRequest& request) const;
+  std::vector<ContextMenuControlEntry> groupEntries(const luciole::ActionRequest& request) const;
   // Shows `entries` of browser actions for `request`, after a Back row when `back` is set.
   void showActionMenu(
       std::vector<ContextMenuControlEntry> entries, const luciole::ActionRequest& request, bool back = false,

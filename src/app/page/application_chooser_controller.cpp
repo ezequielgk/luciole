@@ -2,6 +2,7 @@
 
 #include "app/page/active_popup.h"
 #include "app/page/page_context.h"
+#include "i18n/i18n.h"
 #include "platform/file_launcher.h"
 #include "render/scene/input_dispatcher.h"
 #include "ui/browser/file_icon.h"
@@ -16,7 +17,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <format>
 #include <string>
 #include <utility>
 
@@ -57,9 +57,10 @@ void ApplicationChooserController::show(const std::vector<luciole::DirectoryEntr
   std::ranges::sort(session->types);
   const auto duplicates = std::ranges::unique(session->types);
   session->types.erase(duplicates.begin(), duplicates.end());
-  session->canSetDefault = session->types.size() == 1
-      && !session->types.front().empty()
-      && session->types.front() != "application/octet-stream";
+  // A folder default is the system file manager, too far-reaching for a per-item choice.
+  const bool singleFileType = session->types.size() == 1 && session->types.front() != "inode/directory";
+  session->canSetDefault =
+      singleFileType && !session->types.front().empty() && session->types.front() != "application/octet-stream";
   Flex* choices = nullptr;
   ScrollView* choiceScroll = nullptr;
   Input* search = nullptr;
@@ -73,18 +74,18 @@ void ApplicationChooserController::show(const std::vector<luciole::DirectoryEntr
   scroll->content()->addChild(
       ui::column(
           {.out = &choices, .align = FlexAlign::Stretch, .gap = Style::spaceXs},
-          ui::label({.text = "Loading applications…", .maxLines = 2})
+          ui::label({.text = i18n::tr("launch.chooser.loading"), .maxLines = 2})
       )
   );
   auto root = ui::column(
       {.align = FlexAlign::Stretch},
       luciole::dialogHeader(
-          entries.size() == 1 ? "Open With" : std::format("Open {} Files With", entries.size()), "apps",
+          i18n::trp("launch.chooser.title", static_cast<long>(entries.size())), "apps",
           [this] { m_page.dismissPopup(); }
       ),
       ui::input(
           {.out = &search,
-           .placeholder = "Search applications…",
+           .placeholder = i18n::tr("launch.chooser.search-placeholder"),
            .clearButtonEnabled = true,
            .onChange =
                [this, session](const std::string& value) {
@@ -100,24 +101,27 @@ void ApplicationChooserController::show(const std::vector<luciole::DirectoryEntr
       std::move(scroll),
       ui::button(
           {.out = &other,
-           .text = "Show Other Applications",
-           .variant = ButtonVariant::Ghost,
+           .text = i18n::tr("launch.chooser.show-other"),
+           .variant = ButtonVariant::Default,
            .onClick =
                [this, session] {
                  if (current(session) && !session->submitting) {
                    session->other = !session->other;
-                   m_other->setText(session->other ? "Show Suggested Applications" : "Show Other Applications");
+                   m_other->setText(
+                       session->other ? i18n::tr("launch.chooser.show-suggested")
+                                      : i18n::tr("launch.chooser.show-other")
+                   );
                    load();
                  }
                }}
       ),
-      ui::separator({.visible = session->types.size() == 1, .participatesInLayout = session->types.size() == 1}),
+      ui::separator({.visible = singleFileType, .participatesInLayout = singleFileType}),
       ui::row(
           {.align = FlexAlign::Center,
            .gap = Style::spaceSm,
-           .visible = session->types.size() == 1,
-           .participatesInLayout = session->types.size() == 1},
-          ui::label({.text = "Use as Default for This File Type", .maxLines = 2, .flexGrow = 1}),
+           .visible = singleFileType,
+           .participatesInLayout = singleFileType},
+          ui::label({.text = i18n::tr("launch.chooser.set-default"), .maxLines = 2, .flexGrow = 1}),
           ui::toggle(
               {.out = &useDefault,
                .enabled = session->canSetDefault,
@@ -192,11 +196,11 @@ void ApplicationChooserController::populate(const std::shared_ptr<Session>& sess
     (void)m_container->removeChild(m_container->children().back().get());
   }
   if (!m_page.actionState(luciole::BrowserAction::OpenWith, session->request).enabled) {
-    showError("The item changed. Select it again.");
+    showError(i18n::tr("launch.chooser.item-changed"));
     apps.choices.clear();
   }
   if (apps.choices.empty()) {
-    m_container->addChild(ui::label({.text = "No matching applications.", .maxLines = 2}));
+    m_container->addChild(ui::label({.text = i18n::tr("launch.chooser.no-match"), .maxLines = 2}));
   }
   bool suggested = true;
   for (const auto& app : apps.choices) {
@@ -211,7 +215,7 @@ void ApplicationChooserController::populate(const std::shared_ptr<Session>& sess
          .controlHeight = Style::controlHeight,
          .contentAlign = ButtonContentAlign::Start,
          .variant = ButtonVariant::Ghost,
-         .tooltip = app.name + (app.isDefault ? " (Default)" : ""),
+         .tooltip = app.isDefault ? i18n::tr("launch.chooser.default-entry", "name", app.name) : app.name,
          .gap = Style::spaceSm,
          .onClick = [this, session, app] { choose(session, app); },
          .configure = [](Button& button) { button.label()->setUseMarkup(false); }}
@@ -229,7 +233,7 @@ void ApplicationChooserController::populate(const std::shared_ptr<Session>& sess
     m_container->addChild(std::move(button));
   }
   if (apps.truncated) {
-    m_container->addChild(ui::label({.text = "More applications match. Refine your search.", .maxLines = 2}));
+    m_container->addChild(ui::label({.text = i18n::tr("launch.chooser.too-many"), .maxLines = 2}));
   }
   m_scroll->requestScrollToOffset(0);
   m_page.popupSurface()->requestLayout();
@@ -249,7 +253,7 @@ void ApplicationChooserController::choose(
     return;
   }
   if (!m_page.actionState(luciole::BrowserAction::OpenWith, session->request).enabled) {
-    showError("The item changed. Select it again.");
+    showError(i18n::tr("launch.chooser.item-changed"));
     return;
   }
   if (!session->useDefault) {
@@ -278,7 +282,7 @@ void ApplicationChooserController::choose(
     m_other->setEnabled(true);
     m_default->setEnabled(session->canSetDefault);
     enableChoices(true);
-    showError(error.empty() ? "Default saved, but the item changed. Select it again." : error);
+    showError(error.empty() ? i18n::tr("launch.chooser.default-saved-changed") : error);
   });
 }
 

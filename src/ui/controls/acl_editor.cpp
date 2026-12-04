@@ -1,5 +1,6 @@
 #include "ui/controls/acl_editor.h"
 
+#include "i18n/i18n.h"
 #include "ui/builders.h"
 #include "ui/controls/button.h"
 #include "ui/controls/card_style.h"
@@ -24,8 +25,7 @@ AclEditor::AclEditor(std::function<void()> changed) : m_changed(std::move(change
   setGap(Style::spaceMd);
   addChild(
       ui::label(
-          {.text = "Rules grant rights to more users and groups. The mask caps the owning group and every named rule; "
-                   "rights above it show their effective value.",
+          {.text = i18n::tr("permissions.acl-editor.rules-hint"),
            .fontSize = Style::fontSizeCaption,
            .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
            .maxLines = 3}
@@ -45,7 +45,7 @@ AclEditor::AclEditor(std::function<void()> changed) : m_changed(std::move(change
 }
 void AclEditor::changed(bool layout) {
   m_draft = m_actual && (m_access != m_actual->access || m_defaults != m_actual->defaults);
-  m_status->setText(m_draft ? "Unsaved access control changes." : "");
+  m_status->setText(m_draft ? i18n::tr("permissions.acl-editor.unsaved") : "");
   m_status->setColor(colorSpecFromRole(ColorRole::OnSurfaceVariant));
   m_rebuild |= layout;
   if (!layout) {
@@ -69,10 +69,12 @@ void AclEditor::sync(const luciole::PermissionSnapshot& snapshot) {
     m_editable = editable;
     m_rebuild = true;
   }
-  m_reason->setText(actual ? actual->message : "ACL inspection is available for one native regular file or folder.");
+  m_reason->setText(actual ? actual->message : i18n::tr("permissions.acl-editor.unsupported-target"));
   const auto message = snapshot.aclOperation ? permissionStatusText(snapshot) : "";
   m_status->setText(
-      snapshot.aclOperation && snapshot.phase == luciole::PermissionPhase::Saving ? "Saving access control…" : message
+      snapshot.aclOperation && snapshot.phase == luciole::PermissionPhase::Saving
+          ? i18n::tr("permissions.acl-editor.saving")
+          : message
   );
   m_status->setColor(colorSpecFromRole(snapshot.failed() ? ColorRole::Error : ColorRole::OnSurfaceVariant));
   m_reason->setColor(colorSpecFromRole(ColorRole::OnSurfaceVariant));
@@ -104,7 +106,7 @@ void AclEditor::updateEffective() {
         ? row.permissions & mask->permissions
         : row.permissions;
     // Only rights the mask actually cuts are worth a note.
-    label->setText("Effective " + permissions(effective));
+    label->setText(i18n::tr("permissions.acl-editor.effective", "rights", permissions(effective)));
     label->setVisible(effective != row.permissions);
     label->setParticipatesInLayout(effective != row.permissions);
   }
@@ -133,7 +135,9 @@ void AclEditor::rebuild() {
   if (!m_actual || !m_actual->supported) {
     return;
   }
-  constexpr std::array names{"Owner", "User", "Owning Group", "Group", "Mask", "Others"};
+  constexpr std::array names{"permissions.acl-editor.owner",        "permissions.acl-editor.user",
+                             "permissions.acl-editor.owning-group", "permissions.acl-editor.group",
+                             "permissions.acl-editor.mask",         "permissions.acl-editor.others"};
   constexpr float nameWidth = 168.0F, removeWidth = Style::controlHeightSm;
   for (const bool defaults : {false, true}) {
     if (defaults && !m_actual->directory) {
@@ -144,11 +148,11 @@ void AclEditor::rebuild() {
     std::unique_ptr<Node> removeDefaults;
     if (defaults && !rows.empty()) {
       removeDefaults = ui::button(
-          {.text = "Remove Defaults",
+          {.text = i18n::tr("permissions.acl-editor.remove-defaults"),
            .glyph = "trash",
            .controlHeight = Style::controlHeightSm,
            .enabled = m_editable,
-           .variant = ButtonVariant::Ghost,
+           .variant = ButtonVariant::Default,
            .onClick = [this] {
              m_defaults.clear();
              changed(true);
@@ -156,11 +160,16 @@ void AclEditor::rebuild() {
       );
     }
     Flex* body = nullptr;
-    m_rows->addChild(luciole::card(defaults ? "Defaults for New Items" : "Rules", &body, std::move(removeDefaults)));
+    m_rows->addChild(
+        luciole::card(
+            i18n::tr(defaults ? "permissions.acl-editor.defaults-title" : "permissions.acl-editor.rules-title"), &body,
+            std::move(removeDefaults)
+        )
+    );
     if (defaults) {
       body->addChild(
           ui::label(
-              {.text = "New files and folders created inside inherit these rules. Existing items keep theirs.",
+              {.text = i18n::tr("permissions.acl-editor.defaults-hint"),
                .fontSize = Style::fontSizeCaption,
                .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
                .maxLines = 2}
@@ -171,12 +180,12 @@ void AclEditor::rebuild() {
             ui::row(
                 {.paddingV = Style::spaceXs},
                 ui::button(
-                    {.text = "Add Defaults",
+                    {.text = i18n::tr("permissions.acl-editor.add-defaults"),
                      .glyph = "plus",
                      .controlHeight = Style::controlHeightSm,
                      .enabled = m_editable,
                      .variant = ButtonVariant::Default,
-                     .tooltip = "Start from this folder's rules",
+                     .tooltip = i18n::tr("permissions.acl-editor.add-defaults-tooltip"),
                      .onClick = [this] {
                        m_defaults = m_access;
                        changed(true);
@@ -190,12 +199,13 @@ void AclEditor::rebuild() {
     // Same grid as the Access card: name column, Read/Write/Execute, then the remove column.
     auto header = ui::row({.align = FlexAlign::Center, .gap = Style::spaceSm});
     header->addChild(ui::label({.text = "", .minWidth = nameWidth, .maxWidth = nameWidth}));
-    for (const auto* text : {"Read", "Write", "Execute"}) {
+    for (const auto* text :
+         {"permissions.acl-editor.read", "permissions.acl-editor.write", "permissions.acl-editor.execute"}) {
       header->addChild(
           ui::column(
               {.align = FlexAlign::Center, .flexGrow = 1.0F},
               ui::label(
-                  {.text = text,
+                  {.text = i18n::tr(text),
                    .fontSize = Style::fontSizeCaption,
                    .color = colorSpecFromRole(ColorRole::OnSurfaceVariant)}
               )
@@ -219,7 +229,10 @@ void AclEditor::rebuild() {
                 ),
                 ui::input(
                     {.value = rule.qualifier,
-                     .placeholder = rule.tag == Tag::User ? "User name or ID" : "Group name or ID",
+                     .placeholder = i18n::tr(
+                         rule.tag == Tag::User ? "permissions.acl-editor.user-placeholder"
+                                               : "permissions.acl-editor.group-placeholder"
+                     ),
                      .enabled = m_editable,
                      .flexGrow = 1.0F,
                      .onChange = [this, defaults, i](const std::string& value) {
@@ -231,7 +244,7 @@ void AclEditor::rebuild() {
         );
       } else {
         who->addChild(
-            ui::label({.text = names[static_cast<std::size_t>(rule.tag)], .fontWeight = FontWeight::SemiBold})
+            ui::label({.text = i18n::tr(names[static_cast<std::size_t>(rule.tag)]), .fontWeight = FontWeight::SemiBold})
         );
       }
       Label* effective = nullptr;
@@ -271,7 +284,7 @@ void AclEditor::rebuild() {
                  .controlHeight = Style::controlHeightSm,
                  .enabled = m_editable && removable,
                  .variant = ButtonVariant::Ghost,
-                 .tooltip = "Remove rule",
+                 .tooltip = i18n::tr("permissions.acl-editor.remove-rule"),
                  .minWidth = removeWidth,
                  .maxWidth = removeWidth,
                  .onClick = [this, defaults, i] {
@@ -290,7 +303,7 @@ void AclEditor::rebuild() {
     for (const bool user : {true, false}) {
       actions->addChild(
           ui::button(
-              {.text = user ? "Add User" : "Add Group",
+              {.text = i18n::tr(user ? "permissions.acl-editor.add-user" : "permissions.acl-editor.add-group"),
                .glyph = user ? "user-plus" : "users-plus",
                .controlHeight = Style::controlHeightSm,
                .enabled = m_editable && rows.size() + (mask ? 1 : 2) <= luciole::maxAclEntries,
@@ -310,12 +323,12 @@ void AclEditor::rebuild() {
     actions->addChild(ui::spacer());
     actions->addChild(
         ui::button(
-            {.text = "Recalculate Mask",
+            {.text = i18n::tr("permissions.acl-editor.recalculate-mask"),
              .glyph = "calculator",
              .controlHeight = Style::controlHeightSm,
              .enabled = m_editable && (mask || rows.size() < luciole::maxAclEntries),
-             .variant = ButtonVariant::Ghost,
-             .tooltip = "Set the mask to the union of the owning group and named rules",
+             .variant = ButtonVariant::Default,
+             .tooltip = i18n::tr("permissions.acl-editor.recalculate-tooltip"),
              .onClick = [this, defaults] { recalculate(defaults); }}
         )
     );

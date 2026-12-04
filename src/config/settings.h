@@ -22,8 +22,11 @@ namespace luciole {
     ActivationMode activationMode = ActivationMode::DoubleClick;
     TypingMode typingMode = TypingMode::Search;
     DropAction dropAction = DropAction::Menu;
+    bool alwaysShowFullPath = false;
     bool singleClickLocationEdit = false;
+    bool browseArchives = true; // Open browses archives in Luciole instead of the default application.
     bool confirmPermanentDeletion = true;
+    bool confirmDriveRemoval = true;
     bool showPermanentDeletion = false;
     bool switchToNewTab = true;
     bool restoreLastWindow = false;
@@ -33,6 +36,7 @@ namespace luciole {
     bool showHidden = false;
     bool showBackups = true;
     bool alwaysShowTabBar = true;
+    bool centerTabs = false;
     bool alwaysShowStatusBar = false;
     bool compactMenus = true;
     bool contextMenuIcons = true;
@@ -59,7 +63,13 @@ namespace luciole {
     bool sidebarTree = false;
     bool showDrives = true;
     bool showNetwork = true;
+    bool showRecent = true;
+    // Add the files Luciole opens or chooses to the recent list other applications share.
+    bool rememberRecent = true;
     bool expandableFolders = false;
+    bool calculateFolderSizes = true;
+    int folderSizeLimit = kDefaultFolderSizeLimit; // 0 counts every item.
+    int diskUsageLimit = kDefaultDiskUsageLimit;   // 0 scans every item.
     bool showPreview = true;
     // File picker windows keep their own preview visibility and layout.
     bool chooserShowPreview = false;
@@ -98,8 +108,11 @@ namespace luciole {
     ActivationMode,
     TypingMode,
     DropAction,
+    AlwaysShowFullPath,
     SingleClickLocationEdit,
+    BrowseArchives,
     ConfirmPermanentDeletion,
+    ConfirmDriveRemoval,
     ShowPermanentDeletion,
     SwitchToNewTab,
     RestoreLastWindow,
@@ -107,6 +120,7 @@ namespace luciole {
     ShowHidden,
     ShowBackups,
     AlwaysShowTabBar,
+    CenterTabs,
     AlwaysShowStatusBar,
     CompactMenus,
     ContextMenuIcons,
@@ -128,6 +142,7 @@ namespace luciole {
     SortDescending,
     DirectoriesFirst,
     HiddenLast,
+    GroupBy,
     ViewMode,
     RememberFolderViews,
     GridIconSize,
@@ -135,16 +150,24 @@ namespace luciole {
     MillerIconSize,
     Density,
     FilenameTruncation,
+    DateFormat,
+    TimeFormat,
     ShowSizeCaption,
     ShowTypeCaption,
     ShowModifiedCaption,
     ShowEmblems,
+    SelectionGutters,
     SidebarWidth,
     ShowSidebar,
     SidebarTree,
     ShowDrives,
     ShowNetwork,
+    ShowRecent,
+    RememberRecent,
     ExpandableFolders,
+    CalculateFolderSizes,
+    FolderSizeLimit,
+    DiskUsageLimit,
     ShowPreview,
     ChooserShowPreview,
     ChooserStartFolder,
@@ -168,6 +191,7 @@ namespace luciole {
     ShowGroupColumn,
     ShowPermissionsColumn,
     ShowLocationColumn,
+    ShowItemsColumn,
     ColumnOrder,
     NameColumnWidth,
     TypeColumnWidth,
@@ -179,6 +203,7 @@ namespace luciole {
     GroupColumnWidth,
     PermissionsColumnWidth,
     LocationColumnWidth,
+    ItemsColumnWidth,
     ThumbnailPolicy,
     ThumbnailMaxFileMib,
     ThumbnailCacheMib,
@@ -209,8 +234,11 @@ namespace luciole {
     static constexpr PreferenceKey<luciole::ActivationMode> ActivationMode{Id::ActivationMode};
     static constexpr PreferenceKey<luciole::TypingMode> TypingMode{Id::TypingMode};
     static constexpr PreferenceKey<luciole::DropAction> DropAction{Id::DropAction};
+    static constexpr PreferenceKey<bool> AlwaysShowFullPath{Id::AlwaysShowFullPath};
     static constexpr PreferenceKey<bool> SingleClickLocationEdit{Id::SingleClickLocationEdit};
+    static constexpr PreferenceKey<bool> BrowseArchives{Id::BrowseArchives};
     static constexpr PreferenceKey<bool> ConfirmPermanentDeletion{Id::ConfirmPermanentDeletion};
+    static constexpr PreferenceKey<bool> ConfirmDriveRemoval{Id::ConfirmDriveRemoval};
     static constexpr PreferenceKey<bool> ShowPermanentDeletion{Id::ShowPermanentDeletion};
     static constexpr PreferenceKey<bool> SwitchToNewTab{Id::SwitchToNewTab};
     static constexpr PreferenceKey<bool> RestoreLastWindow{Id::RestoreLastWindow};
@@ -218,6 +246,7 @@ namespace luciole {
     static constexpr PreferenceKey<bool> ShowHidden{Id::ShowHidden};
     static constexpr PreferenceKey<bool> ShowBackups{Id::ShowBackups};
     static constexpr PreferenceKey<bool> AlwaysShowTabBar{Id::AlwaysShowTabBar};
+    static constexpr PreferenceKey<bool> CenterTabs{Id::CenterTabs};
     static constexpr PreferenceKey<bool> AlwaysShowStatusBar{Id::AlwaysShowStatusBar};
     static constexpr PreferenceKey<bool> CompactMenus{Id::CompactMenus};
     static constexpr PreferenceKey<bool> ContextMenuIcons{Id::ContextMenuIcons};
@@ -239,6 +268,7 @@ namespace luciole {
     static constexpr PreferenceKey<bool> SortDescending{Id::SortDescending};
     static constexpr PreferenceKey<bool> DirectoriesFirst{Id::DirectoriesFirst};
     static constexpr PreferenceKey<bool> HiddenLast{Id::HiddenLast};
+    static constexpr PreferenceKey<luciole::Grouping> GroupBy{Id::GroupBy};
     static constexpr PreferenceKey<luciole::ViewMode> ViewMode{Id::ViewMode};
     static constexpr PreferenceKey<bool> RememberFolderViews{Id::RememberFolderViews};
     static constexpr PreferenceKey<int> GridIconSize{Id::GridIconSize};
@@ -246,16 +276,24 @@ namespace luciole {
     static constexpr PreferenceKey<int> MillerIconSize{Id::MillerIconSize};
     static constexpr PreferenceKey<luciole::ViewDensity> Density{Id::Density};
     static constexpr PreferenceKey<luciole::FilenameTruncation> FilenameTruncation{Id::FilenameTruncation};
+    static constexpr PreferenceKey<luciole::DateFormat> DateFormat{Id::DateFormat};
+    static constexpr PreferenceKey<luciole::TimeFormat> TimeFormat{Id::TimeFormat};
     static constexpr PreferenceKey<bool> ShowSizeCaption{Id::ShowSizeCaption};
     static constexpr PreferenceKey<bool> ShowTypeCaption{Id::ShowTypeCaption};
     static constexpr PreferenceKey<bool> ShowModifiedCaption{Id::ShowModifiedCaption};
     static constexpr PreferenceKey<bool> ShowEmblems{Id::ShowEmblems};
+    static constexpr PreferenceKey<bool> SelectionGutters{Id::SelectionGutters};
     static constexpr PreferenceKey<int> SidebarWidth{Id::SidebarWidth};
     static constexpr PreferenceKey<bool> ShowSidebar{Id::ShowSidebar};
     static constexpr PreferenceKey<bool> SidebarTree{Id::SidebarTree};
     static constexpr PreferenceKey<bool> ShowDrives{Id::ShowDrives};
     static constexpr PreferenceKey<bool> ShowNetwork{Id::ShowNetwork};
+    static constexpr PreferenceKey<bool> ShowRecent{Id::ShowRecent};
+    static constexpr PreferenceKey<bool> RememberRecent{Id::RememberRecent};
     static constexpr PreferenceKey<bool> ExpandableFolders{Id::ExpandableFolders};
+    static constexpr PreferenceKey<bool> CalculateFolderSizes{Id::CalculateFolderSizes};
+    static constexpr PreferenceKey<int> FolderSizeLimit{Id::FolderSizeLimit};
+    static constexpr PreferenceKey<int> DiskUsageLimit{Id::DiskUsageLimit};
     static constexpr PreferenceKey<bool> ShowPreview{Id::ShowPreview};
     static constexpr PreferenceKey<bool> ChooserShowPreview{Id::ChooserShowPreview};
     static constexpr PreferenceKey<luciole::ChooserStartFolder> ChooserStartFolder{Id::ChooserStartFolder};
@@ -279,6 +317,7 @@ namespace luciole {
     static constexpr PreferenceKey<bool> ShowGroupColumn{Id::ShowGroupColumn};
     static constexpr PreferenceKey<bool> ShowPermissionsColumn{Id::ShowPermissionsColumn};
     static constexpr PreferenceKey<bool> ShowLocationColumn{Id::ShowLocationColumn};
+    static constexpr PreferenceKey<bool> ShowItemsColumn{Id::ShowItemsColumn};
     static constexpr PreferenceKey<luciole::DetailsColumnOrder> ColumnOrder{Id::ColumnOrder};
     static constexpr PreferenceKey<int> NameColumnWidth{Id::NameColumnWidth};
     static constexpr PreferenceKey<int> TypeColumnWidth{Id::TypeColumnWidth};
@@ -290,6 +329,7 @@ namespace luciole {
     static constexpr PreferenceKey<int> GroupColumnWidth{Id::GroupColumnWidth};
     static constexpr PreferenceKey<int> PermissionsColumnWidth{Id::PermissionsColumnWidth};
     static constexpr PreferenceKey<int> LocationColumnWidth{Id::LocationColumnWidth};
+    static constexpr PreferenceKey<int> ItemsColumnWidth{Id::ItemsColumnWidth};
     static constexpr PreferenceKey<luciole::ThumbnailPolicy> ThumbnailPolicy{Id::ThumbnailPolicy};
     static constexpr PreferenceKey<int> ThumbnailMaxFileMib{Id::ThumbnailMaxFileMib};
     static constexpr PreferenceKey<int> ThumbnailCacheMib{Id::ThumbnailCacheMib};
@@ -318,15 +358,17 @@ namespace luciole {
   private:
     BrowserPreferenceId m_preference;
     std::variant<
-        std::monostate, bool, int, double, SortField, ViewMode, ViewDensity, FilenameTruncation, DetailsColumnOrder,
-        ToolbarOrder, ActivationMode, TypingMode, DropAction, ThumbnailPolicy, ChooserStartFolder, ColorScheme,
-        OperationsButton, std::string, KeybindConfig>
+        std::monostate, bool, int, double, SortField, Grouping, ViewMode, ViewDensity, FilenameTruncation, DateFormat,
+        TimeFormat, DetailsColumnOrder, ToolbarOrder, ActivationMode, TypingMode, DropAction, ThumbnailPolicy,
+        ChooserStartFolder, ColorScheme, OperationsButton, std::string, KeybindConfig>
         m_value;
   };
 
   // The TOML spelling of sort fields and view modes, shared by settings.toml and the folder view state.
   std::string_view sortFieldName(SortField field);
   std::optional<SortField> sortFieldFromName(std::string_view name);
+  std::string_view groupingName(Grouping grouping);
+  std::optional<Grouping> groupingFromName(std::string_view name);
   std::string_view viewModeName(ViewMode mode);
   std::optional<ViewMode> viewModeFromName(std::string_view name);
 

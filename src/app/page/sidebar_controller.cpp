@@ -2,6 +2,7 @@
 
 #include "app/drive_removal.h"
 #include "app/operation_hub.h"
+#include "app/page/active_popup.h"
 #include "app/page/drag_drop_controller.h"
 #include "app/page/menu_controller.h"
 #include "app/page/page_context.h"
@@ -17,16 +18,19 @@
 #include "fs/directory_entries.h"
 #include "fs/drive_monitor.h"
 #include "fs/file_metadata.h"
+#include "fs/location.h"
+#include "i18n/i18n.h"
 #include "platform/desktop_integration.h"
 #include "render/animation/animation_manager.h"
 #include "ui/browser/action_shortcuts.h"
 #include "ui/browser/places_sidebar.h"
 #include "ui/builders.h"
+#include "ui/dialogs/dialog_chrome.h"
 #include "ui/palette.h"
+#include "wayland/popup_surface.h"
 #include "wayland/toplevel_surface.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <string>
 #include <unistd.h>
@@ -39,6 +43,32 @@ SidebarController::SidebarController(
     : m_page(page), m_pins(pins), m_drives(drives), m_preferences(preferences), m_animations(animations),
       m_menus(menus), m_renamer(renamer), m_properties(properties), m_drags(drags) {}
 
+namespace {
+  // Without GVfs's recent backend the place could only show an error.
+  bool shownRecent(const luciole::BrowserSettings& settings) {
+    return settings.showRecent && luciole::uriSchemeSupported("recent");
+  }
+
+  // One full sentence per removal kind and cause, so translations never splice a verb into a sentence.
+  std::string
+  driveRemovalError(luciole::DriveRemoval removal, const luciole::DriveRemoveResult& result, const std::string& users) {
+    using enum luciole::DriveRemoval;
+    if (!result.busy) {
+      return removal == Eject   ? i18n::tr("sidebar.eject.failed", "error", result.error)
+          : removal == PowerOff ? i18n::tr("sidebar.safe-remove.failed", "error", result.error)
+                                : i18n::tr("sidebar.unmount.failed", "error", result.error);
+    }
+    if (users.empty()) {
+      return removal == Eject   ? i18n::tr("sidebar.eject.files-open")
+          : removal == PowerOff ? i18n::tr("sidebar.safe-remove.files-open")
+                                : i18n::tr("sidebar.unmount.files-open");
+    }
+    return removal == Eject   ? i18n::tr("sidebar.eject.in-use", "users", users)
+        : removal == PowerOff ? i18n::tr("sidebar.safe-remove.in-use", "users", users)
+                              : i18n::tr("sidebar.unmount.in-use", "users", users);
+  }
+} // namespace
+
 void SidebarController::load(const luciole::BrowserSettings& settings) {
   m_sidebarWidth = settings.sidebarWidth;
   m_state.setPreferred(settings.showSidebar);
@@ -47,6 +77,7 @@ void SidebarController::load(const luciole::BrowserSettings& settings) {
   m_sidebarTree = settings.sidebarTree;
   m_showDrives = settings.showDrives;
   m_showNetwork = settings.showNetwork;
+  m_showRecent = shownRecent(settings);
   m_showToggle = settings.showSidebarButton;
 }
 
@@ -72,6 +103,12 @@ void SidebarController::applySettings(
     m_showNetwork = settings.showNetwork;
     if (m_places) {
       m_places->setShowNetwork(m_showNetwork);
+    }
+  }
+  if (force || before.showRecent != settings.showRecent) {
+    m_showRecent = shownRecent(settings);
+    if (m_places) {
+      m_places->setShowRecent(m_showRecent);
     }
   }
   if (force || before.sidebarWidth != settings.sidebarWidth) {
@@ -176,6 +213,7 @@ void SidebarController::configureCallbacks() {
   m_places->setTreeEnabled(m_sidebarTree);
   m_places->setShowDrives(m_showDrives);
   m_places->setShowNetwork(m_showNetwork);
+  m_places->setShowRecent(m_showRecent);
   m_places->setOpenCallback([this](const luciole::Location& location) {
     m_page.setActionMessage({});
     m_page.browser().open(location);
@@ -200,12 +238,12 @@ void SidebarController::configureCallbacks() {
 
 void SidebarController::openDrive(const std::string& key) {
   m_page.setActionMessage({});
-  m_page.browser().openDrive(m_drives, key, [this, lifetime = std::weak_ptr(m_lifetime)](std::string error) {
+  m_page.browser().openDrive(m_drives, key, [this, lifetime = std::weak_ptr(m_lifetime)](const std::string& error) {
     if (lifetime.expired()) {
       return;
     }
     if (!error.empty()) {
-      m_page.actionError(std::format("Could not mount the drive: {}", error));
+      m_page.actionError(i18n::tr("sidebar.mount.failed", "error", error));
       return;
     }
     m_page.dispatcher().setFocus(m_page.fileList()->focusArea());
@@ -215,18 +253,89 @@ void SidebarController::openDrive(const std::string& key) {
 
 void SidebarController::removeDrive(const std::string& key) {
   const auto* drive = m_drives.find(key);
-  if (drive == nullptr || !drive->root || m_removingDrive) {
+  if (drive == nullptr
+      || !drive->root
+      || drive->removal == luciole::DriveRemoval::None
+      || m_removingDrive
+      || m_page.activePopup().kind() == ActivePopup::Kind::DriveRemoval) {
     return;
   }
+  if (!m_page.settings().confirmDriveRemoval) {
+    beginDriveRemoval(*drive);
+    return;
+  }
+  if (!m_page.popupAvailable()) {
+    return;
+  }
+  const auto closed = std::make_shared<bool>(false);
+  const auto dismiss = [this] { m_page.dismissPopup(); };
+  Button* cancel = nullptr;
+  Label* title = nullptr;
+  auto root = ui::column(
+      {.align = FlexAlign::Stretch},
+      luciole::dialogHeader(
+          i18n::tr(
+              "sidebar.drive-removal.confirm-title", "action", luciole::driveRemovalLabel(drive->removal), "name",
+              drive->label
+          ),
+          "player-eject", dismiss, &title
+      ),
+      ui::label(
+          {.text = i18n::tr("sidebar.drive-removal.confirm-hint"),
+           .maxWidth = m_page.dialogWidth(DialogWidth::Small) - 24.0F,
+           .maxLines = 4}
+      ),
+      ui::row(
+          {.justify = FlexJustify::End, .gap = Style::spaceSm},
+          ui::button(
+              {.out = &cancel, .text = i18n::tr("common.cancel"), .variant = ButtonVariant::Default, .onClick = dismiss}
+          ),
+          ui::button(
+              {.text = std::string(luciole::driveRemovalLabel(drive->removal)),
+               .variant = ButtonVariant::Primary,
+               .onClick = [this, selected = *drive, closed] {
+                 if (std::exchange(*closed, true)) {
+                   return;
+                 }
+                 m_page.dismissPopup();
+                 beginDriveRemoval(selected);
+               }}
+          )
+      )
+  );
+  title->setUseMarkup(false);
+  title->setMaxLines(2);
+  title->setEllipsize(TextEllipsize::Middle);
+  luciole::applyDialogStyle(*root);
+  m_page.showDialog(std::move(root), DialogWidth::Small);
+  if (m_page.popupSurface()) {
+    m_page.activePopup().bind(ActivePopup::Kind::DriveRemoval, [closed] { *closed = true; });
+    m_page.popupDispatcher().setFocus(cancel->inputArea());
+  }
+}
+
+void SidebarController::beginDriveRemoval(const luciole::Drive& selected) {
+  const auto* drive = m_drives.find(selected.key);
+  if (m_removingDrive) {
+    return;
+  }
+  if (!drive
+      || !drive->root
+      || drive->root != selected.root
+      || drive->removal != selected.removal
+      || drive->label != selected.label) {
+    m_page.actionError(i18n::tr("sidebar.drive-removal.drive-changed"));
+    return;
+  }
+  const auto key = selected.key;
   const auto root = *drive->root;
-  auto verb = std::string(luciole::driveRemovalLabel(drive->removal));
-  std::ranges::transform(verb, verb.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  const auto removal = drive->removal;
   m_removingDrive = true;
   m_page.jobs().leaveDrive(root);
   removeDriveAfterPreparation(
       [this, root, lifetime = std::weak_ptr(m_lifetime)](auto done) {
         if (lifetime.expired()) {
-          done(luciole::FileError{luciole::FileErrorKind::Cancelled, "Drive removal cancelled."});
+          done(luciole::FileError{luciole::FileErrorKind::Cancelled, i18n::tr("sidebar.drive-removal.cancelled")});
           return;
         }
         m_page.jobs().prepareDriveRemoval(root, std::move(done));
@@ -236,26 +345,26 @@ void SidebarController::removeDrive(const std::string& key) {
       },
       [this, key, root, lifetime = std::weak_ptr(m_lifetime)](auto done) {
         if (lifetime.expired()) {
-          done({.error = "Drive removal cancelled.", .busy = false, .blockers = {}});
+          done({.error = i18n::tr("sidebar.drive-removal.cancelled"), .busy = false, .blockers = {}});
           return;
         }
         const auto* current = m_drives.find(key);
         if (!current || current->root != root) {
-          done({.error = "This drive can no longer be removed.", .busy = false, .blockers = {}});
+          done({.error = i18n::tr("sidebar.drive-removal.not-removable"), .busy = false, .blockers = {}});
           return;
         }
         m_drives.remove(key, std::move(done));
       },
-      [this, verb = std::move(verb), lifetime = std::weak_ptr(m_lifetime)](luciole::DriveRemoveResult result) {
+      [this, removal, lifetime = std::weak_ptr(m_lifetime)](const luciole::DriveRemoveResult& result) {
         if (lifetime.expired()) {
           return;
         }
         m_removingDrive = false;
-        if (result.error.empty()) {
+        if (result.cancelled || result.error.empty()) {
           return;
         }
         if (!result.busy) {
-          m_page.actionError(std::format("Could not {} the drive: {}", verb, result.error));
+          m_page.actionError(driveRemovalError(removal, result, {}));
           return;
         }
         // Name who keeps it busy; for this process, its running file jobs say more than its name.
@@ -274,14 +383,16 @@ void SidebarController::removeDrive(const std::string& key) {
         std::ranges::sort(users);
         users.erase(std::ranges::unique(users).begin(), users.end());
         std::string names;
-        for (std::size_t i = 0; i < users.size(); ++i) {
-          names += i == 0 ? "" : (i + 1 == users.size() ? " and " : ", ");
+        for (std::size_t i = 0; i + 1 < users.size(); ++i) {
+          names += i == 0 ? "" : ", ";
           names += users[i];
         }
-        m_page.actionError(
-            names.empty() ? std::format("Could not {} the drive: files on it are still open.", verb)
-                          : std::format("Could not {} the drive: it is in use by {}.", verb, names)
-        );
+        if (users.size() > 1) {
+          names = i18n::tr("sidebar.drive-removal.names-list", "names", names, "last", users.back());
+        } else if (!users.empty()) {
+          names = users.front();
+        }
+        m_page.actionError(driveRemovalError(removal, result, names));
       }
   );
 }
@@ -292,7 +403,9 @@ void SidebarController::openDriveMenu(const std::string& key, float x, float y) 
     return;
   }
   std::vector<ContextMenuControlEntry> entries{
-      {.id = 1, .label = drive->root || drive->activation ? "Open" : "Mount and Open", .glyph = "folder-open"}
+      {.id = 1,
+       .label = drive->root || drive->activation ? i18n::tr("common.open") : i18n::tr("sidebar.mount.open-action"),
+       .glyph = "folder-open"}
   };
   if (drive->removal != luciole::DriveRemoval::None) {
     entries.push_back(
@@ -300,9 +413,13 @@ void SidebarController::openDriveMenu(const std::string& key, float x, float y) 
     );
   }
   const bool canShowProperties = drive->root.has_value();
+  const bool canAnalyzeUsage = drive->root.has_value() && drive->root->isNative();
   if (canShowProperties) {
     entries.push_back({.label = "", .separator = true});
-    entries.push_back({.id = 3, .label = "Properties", .glyph = "info-circle"});
+    if (canAnalyzeUsage) {
+      entries.push_back({.id = 4, .label = i18n::tr("actions.app.disk-usage"), .glyph = "chart-pie"});
+    }
+    entries.push_back({.id = 3, .label = i18n::tr("common.properties"), .glyph = "info-circle"});
   }
   m_menus.showContextMenu(
       std::move(entries),
@@ -311,6 +428,12 @@ void SidebarController::openDriveMenu(const std::string& key, float x, float y) 
           openDrive(key);
         } else if (action == 2) {
           removeDrive(key);
+        } else if (action == 4) {
+          const auto* target = m_drives.find(key);
+          if (target == nullptr || !target->root || !target->root->isNative()) {
+            return;
+          }
+          m_page.openDiskUsage(*target->root);
         } else if (action == 3) {
           const auto* target = m_drives.find(key);
           if (target == nullptr || !target->root) {
@@ -333,9 +456,7 @@ void SidebarController::openDriveMenu(const std::string& key, float x, float y) 
 
 void SidebarController::pinFolders(std::vector<luciole::Bookmark> bookmarks, std::size_t before, bool belowSeparator) {
   if (!m_pins.add(std::move(bookmarks), before, belowSeparator)) {
-    m_page.actionError(
-        m_pins.busy() ? "Pins are being saved. Try again shortly." : "Reload valid pins before editing them."
-    );
+    m_page.actionError(m_pins.busy() ? i18n::tr("sidebar.pins.saving") : i18n::tr("sidebar.pins.reload-needed"));
   }
 }
 
@@ -353,7 +474,7 @@ std::unique_ptr<Node> SidebarController::buildResizeHandle() {
        .cursorShape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COL_RESIZE,
        .focusable = true,
        .tabStop = true,
-       .tooltip = "Resize Places; Left/Right adjusts, Home resets",
+       .tooltip = i18n::tr("sidebar.resize.tooltip"),
        .width = kHandleWidth,
        .onEnter = [this](const auto&) { m_page.surface().requestUpdate(); },
        .onLeave = [this] { m_page.surface().requestUpdate(); },
@@ -522,7 +643,10 @@ void SidebarController::layout() {
   m_sidebarPanel->setExcludeSubtreeFromTabOrder(!visible());
   m_toggle->setSelected(visible());
   m_toggle->setTooltip(
-      luciole::shortcutTooltip(visible() ? "Hide sidebar" : "Show sidebar", luciole::KeybindCommand::ToggleSidebar)
+      luciole::shortcutTooltip(
+          visible() ? i18n::tr("sidebar.toggle.hide") : i18n::tr("sidebar.toggle.show"),
+          luciole::KeybindCommand::ToggleSidebar
+      )
   );
   const float sidebarWidth = static_cast<float>(std::min(m_sidebarWidth, maximumWidth()));
   m_places->setMinWidth(sidebarWidth);

@@ -9,6 +9,7 @@
 #include "app/page/create_controller.h"
 #include "app/page/details_header_controller.h"
 #include "app/page/dialog_dropdown.h"
+#include "app/page/disk_usage_controller.h"
 #include "app/page/drag_drop_controller.h"
 #include "app/page/file_keyboard_controller.h"
 #include "app/page/folder_icon_controller.h"
@@ -21,6 +22,7 @@
 #include "app/page/preview_controller.h"
 #include "app/page/program_controller.h"
 #include "app/page/properties_controller.h"
+#include "app/page/recent_controller.h"
 #include "app/page/rename_controller.h"
 #include "app/page/settings_controller.h"
 #include "app/page/shortcuts_controller.h"
@@ -91,12 +93,14 @@ public:
       luciole::WindowSurface& surface, InputDispatcher& dispatcher, AnimationManager& animations,
       luciole::PinService& pins, luciole::DriveMonitor& drives, luciole::FileIconCache& icons,
       luciole::ThumbnailService& thumbnails, luciole::ViewPreferenceWriter& preferences,
-      luciole::FolderViewService* folderViews, OperationHub& hub, luciole::TabId id
+      luciole::FolderViewService* folderViews, luciole::RecentFiles& recentFiles, OperationHub& hub, luciole::TabId id
   );
 
   luciole::BrowserController& browser() override;
   const luciole::BrowserController& browser() const;
-  void focusMiller(std::size_t index, bool reveal = true);
+  luciole::BrowserController& locationBrowser() override;
+  const luciole::BrowserController& locationBrowser() const;
+  void focusMiller(std::size_t index, bool reveal = true) override;
   // A FileChooser portal page: `open` receives every Open but a single folder, which still navigates; `cancel`
   // receives an Escape nothing else consumed. Set before the scene is built.
   struct ChooserHooks {
@@ -104,6 +108,10 @@ public:
     std::function<void()> cancel;
   };
   void setChooser(ChooserHooks hooks);
+  // Adds files a file picker returned to the shared recent list, as GTK's picker does.
+  void rememberChosen(const std::vector<luciole::Location>& files);
+  // Filters the page's browser and every Miller column; new columns copy their parent's filter.
+  void setEntryFilter(const luciole::DirectoryModel::EntryFilter& filter);
   bool choosing() const override;
 
   ~BrowserPage();
@@ -155,6 +163,8 @@ public:
   void focusChanged(InputArea* focused);
   void windowFocusChanged(bool entered);
   bool completeLocationOnTab(std::uint32_t modifiers);
+  bool inlineRenameTab(bool reverse);
+  void commitInlineRename();
   bool sidebarKey(const KeyboardEvent& event);
   bool sidebarOverlays(float x, float y) const;
   void prepareSidebar(float width);
@@ -172,6 +182,8 @@ public:
   bool popup() const;
   bool dimsWindow() const;
   bool overlay() const override;
+  // Mouse Back/Forward while an overlay covers the page: Disk Usage walks its own folder history.
+  void overlayNavigate(bool back);
   bool previewVisible() const;
   int previewWidth() const;
   float previewAreaWidth() const;
@@ -227,8 +239,10 @@ private:
   // Resizes, positions and arranges the dialog frame on its surface for the current window.
   void layoutDialogFrame();
   luciole::ActionContext actionContext() const;
+  luciole::ActionContext actionContextExcluding(const OperationJob* ignoreJob) const;
   luciole::ActionRequest actionRequest(bool withTargets) const override;
   luciole::ActionRequest requestFor(const std::vector<luciole::DirectoryEntry>& entries) const override;
+  void openDiskUsage(const luciole::Location& location) override;
   luciole::ActionState actionState(Action action, const luciole::ActionRequest& request) const override;
   void dispatchAction(Action action) override;
   void dispatchAction(Action action, const luciole::ActionRequest& request) override;
@@ -240,6 +254,7 @@ private:
   void openTerminal(const luciole::Location& target);
   void sortAction(Action action);
   void openTargets(const std::vector<luciole::DirectoryEntry>& targets);
+  void recordUse(const luciole::DirectoryEntry& file);
   void pinTargets(const std::vector<luciole::DirectoryEntry>& targets);
   void unpinTargets(const std::vector<luciole::DirectoryEntry>& targets);
   void openPatternSelection(const luciole::ActionRequest& request);
@@ -279,6 +294,15 @@ private:
   float rowIconSize() const override;
   void captureViewAnchor() override;
   void resetFileView() override;
+  void setRenamingEntry(std::optional<luciole::EntryId> entry, bool cancelGesture = false) override;
+  std::optional<LayoutRect> entryNameRect(luciole::EntryId id, float singleLineHeight) const override;
+  void ensureNameColumnVisible() override;
+  bool canInlineRenameInCurrentFolder(const OperationJob* ignoreJob) const override;
+  bool canInlineRename(const luciole::DirectoryEntry& entry, const OperationJob* ignoreJob) const override;
+  void refreshAfterRename(
+      const luciole::Location& source, std::optional<luciole::Location> revealDestination = std::nullopt
+  ) override;
+  void notifyTextInputChanged(TextInputClient& client) override;
 
   void operationProgressTick();
 
@@ -327,9 +351,11 @@ private:
   bool windowKey(const KeyboardEvent& event);
   bool navigationKey(const KeyboardEvent& event, bool editing);
   bool millerKey(const KeyboardEvent& event);
-  // Parent folder: the parent Miller column when there is one, otherwise the parent folder, selecting the folder
-  // just left once it loads.
+  // Parent folder: the parent Miller column, a new column for the first column's parent, otherwise the parent
+  // folder, selecting the folder just left once it loads.
   void leaveFolder();
+  // Back or forward through the column history in Column view, otherwise the folder history.
+  void navigateHistory(bool back);
 
   // Frame: prepareFrame() syncs the page and its controllers, then layoutFrame() lays them out.
   void syncBrowser();
@@ -343,6 +369,7 @@ private:
   std::unique_ptr<Flex> buildToolbar();
   // Hides the toolbar buttons that Settings turns off.
   void showToolbarButtons();
+  void syncClockRefresh();
   // Places the toolbar items in the saved order.
   void arrangeToolbar();
   // Opens the toolbar menu for the item under a right-click that the item itself left unhandled.
@@ -383,6 +410,9 @@ private:
   VirtualGridView* m_regularList = nullptr;
   bool m_millerFocusPending = false;
   bool m_restartMiller = false;
+  // The focused view's folder and model; a folder change within the same view resets the file view.
+  std::optional<luciole::Location> m_viewLocation;
+  const luciole::DirectoryModel* m_viewModel = nullptr;
   const luciole::BrowserController* m_lastBrowser = nullptr;
   luciole::ActivationMode m_activationMode = luciole::ActivationMode::DoubleClick;
   NameDialog* m_patternEditor = nullptr;
@@ -409,6 +439,8 @@ private:
   luciole::DriveMonitor& m_drives;
   luciole::FileLauncher m_launcher;
   std::vector<luciole::Location> m_revealTargets;
+  std::optional<std::uint64_t> m_revealScannedGeneration;
+  std::vector<std::uint32_t> m_swallowedInlineButtons;
   bool m_revealProperties = false;
   float m_pointerX = 0;
   float m_pointerY = 0;
@@ -418,6 +450,7 @@ private:
   PageJobs m_jobs;
   DialogDropdown m_dialogDropdown{*this, m_connection, m_renderer};
   TrashController m_trashController{*this};
+  RecentController m_recentController;
   FolderViewController m_folderView{*this, m_folderViews, m_browser, m_miller};
   RenameController m_renameController{*this, m_pins};
   FolderIconController m_folderIconController{*this, m_icons};
@@ -433,6 +466,7 @@ private:
   CreateController m_createController{*this, m_templates, m_submenus};
   MountController m_mountController{*this};
   ArchiveController m_archiveController{*this, m_launcher, m_icons, m_connection};
+  DiskUsageController m_diskUsageController{*this, m_icons, m_trashController};
   TransferController m_transferController{*this, [this] { operationProgressTick(); }, m_createController};
   OperationsController m_operations{*this, m_hub, [this](luciole::JobId id, bool retry) {
                                       if (m_operationRequest) {
@@ -478,9 +512,11 @@ private:
   luciole::PathCompletion m_siblingCompletion;
   std::optional<luciole::ViewMode> m_appliedViewMode;
   std::optional<luciole::EntryId> m_viewAnchor;
+  float m_viewAnchorHeaderOffset = 0;
   bool m_sortScrollPending = false;
   std::uint64_t m_visitSerial = 0;
   std::optional<luciole::BrowseViewport> m_pendingHistoryViewport;
+  Timer m_clockRefresh;
   Node* m_root = nullptr;
   std::unique_ptr<Node> m_detachedRoot;
   Flex* m_body = nullptr;

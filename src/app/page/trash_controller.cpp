@@ -8,6 +8,7 @@
 #include "core/input/key_symbols.h"
 #include "core/ui_phase.h"
 #include "fs/gio_ptr.h"
+#include "i18n/i18n.h"
 #include "platform/desktop_integration.h"
 #include "render/scene/input_dispatcher.h"
 #include "ui/browser/file_error_text.h"
@@ -35,26 +36,42 @@ bool TrashController::canTrashItems(const std::vector<luciole::DirectoryEntry>& 
 
 void TrashController::trashItems(const std::vector<luciole::DirectoryEntry>& targets) {
   if (!canTrashItems(targets) || !m_page.targetsCurrent(targets)) {
-    m_page.actionError("This selection cannot be moved to Trash right now.");
+    m_page.actionError(i18n::tr("trash.error.not-trashable"));
     return;
   }
-  m_page.cancelDrag();
   std::vector<luciole::Location> sources;
   sources.reserve(targets.size());
   for (const auto& target : targets) {
     sources.push_back(target.location());
   }
+  (void)trashLocations(std::move(sources));
+}
+
+std::optional<luciole::JobId> TrashController::trashLocations(std::vector<luciole::Location> sources) {
+  if (sources.empty()
+      || sources.size() > 4096
+      || m_page.choosing()
+      || m_page.operationsBusy()
+      || !std::ranges::all_of(sources, [](const luciole::Location& loc) {
+           return loc.nativePath().has_value() && !loc.isTrash() && !loc.isRecent() && loc.parent().has_value();
+         })) {
+    m_page.actionError(i18n::tr("trash.error.not-trashable"));
+    return std::nullopt;
+  }
+  m_page.cancelDrag();
   const auto job = m_page.jobs().create<luciole::TrashService>();
   if (!job->service<luciole::TrashService>().prepare(std::move(sources))) {
-    m_page.actionError("Another Trash operation is still finishing.");
+    m_page.actionError(i18n::tr("trash.busy.trash"));
+    return std::nullopt;
   }
+  return job->id();
 }
 
 void TrashController::restore(const std::vector<luciole::DirectoryEntry>& targets) {
   m_page.cancelDrag();
   m_page.setActionMessage({});
   if (!m_page.jobs().create<luciole::RestoreService>()->service<luciole::RestoreService>().start(targets)) {
-    m_page.actionError("Could not start restoring the selection.");
+    m_page.actionError(i18n::tr("trash.error.restore-start-failed"));
   }
 }
 
@@ -66,15 +83,15 @@ void TrashController::restoreChanged(OperationJob& job) {
       return std::ranges::count(results, outcome, &luciole::RestoreResult::outcome);
     };
     const auto restored = count(luciole::RestoreOutcome::Restored);
-    std::string message = std::format(
-        "{} item{} {}", restored, restored == 1 ? "" : "s", restore.moving() ? "moved out of Trash" : "restored"
-    );
+    std::string message =
+        restore.moving() ? i18n::trp("trash.toast.moved-out", restored) : i18n::trp("trash.toast.restored", restored);
     for (const auto& [outcome, label] :
-         {std::pair{luciole::RestoreOutcome::Skipped, "skipped"}, std::pair{luciole::RestoreOutcome::Failed, "failed"},
-          std::pair{luciole::RestoreOutcome::Cancelled, "cancelled"},
-          std::pair{luciole::RestoreOutcome::Unconfirmed, "could not be confirmed"}}) {
+         {std::pair{luciole::RestoreOutcome::Skipped, "trash.count.skipped"},
+          std::pair{luciole::RestoreOutcome::Failed, "trash.count.failed"},
+          std::pair{luciole::RestoreOutcome::Cancelled, "trash.count.cancelled"},
+          std::pair{luciole::RestoreOutcome::Unconfirmed, "trash.count.unconfirmed"}}) {
       if (const auto amount = count(outcome); amount != 0) {
-        message += std::format(" · {} {}", amount, label);
+        message += " · " + i18n::tr(label, "count", amount);
       }
     }
     const auto error = std::ranges::find_if(results, [](const auto& item) { return item.error.has_value(); });
@@ -86,35 +103,36 @@ void TrashController::restoreChanged(OperationJob& job) {
   }
 }
 
-void TrashController::deleteItems(const std::vector<luciole::DirectoryEntry>& targets) {
+std::optional<luciole::JobId> TrashController::deleteItems(const std::vector<luciole::DirectoryEntry>& targets) {
   if (targets.empty()) {
-    return;
+    return std::nullopt;
   }
   if (m_page.settings().confirmPermanentDeletion
       || std::ranges::any_of(targets, [](const auto& entry) { return entry.location().isAdmin(); })) {
-    openEmptyTrash(targets);
-    return;
+    return openEmptyTrash(targets);
   }
   m_page.cancelDrag();
-  if (!m_page.jobs().create<luciole::EmptyTrashService>()->service<luciole::EmptyTrashService>().deleteSelection(
-          targets
-      )) {
-    m_page.actionError("Could not start deleting the selection.");
+  const auto job = m_page.jobs().create<luciole::EmptyTrashService>();
+  if (!job->service<luciole::EmptyTrashService>().deleteSelection(targets)) {
+    m_page.actionError(i18n::tr("trash.error.delete-start-failed"));
+    return std::nullopt;
   }
+  return job->id();
 }
 
-void TrashController::openEmptyTrash(std::optional<std::vector<luciole::DirectoryEntry>> selection) {
+std::optional<luciole::JobId>
+TrashController::openEmptyTrash(std::optional<std::vector<luciole::DirectoryEntry>> selection) {
   if (m_page.jobs().busy()) {
-    m_page.actionError("Another file operation is still finishing.");
-    return;
+    m_page.actionError(i18n::tr("trash.busy.operation"));
+    return std::nullopt;
   }
   const bool outsideTrash = selection && !selection->empty() && !selection->front().location().isTrash();
   m_page.cancelDrag();
   const float width = m_page.dialogWidth(DialogWidth::Small);
-  std::string title = "Empty Trash?";
+  std::string title = i18n::tr("trash.empty.title");
   if (selection) {
-    title = selection->size() == 1 ? std::format("Delete “{}”?", selection->front().displayName())
-                                   : std::format("Delete {} items?", selection->size());
+    title = selection->size() == 1 ? i18n::tr("trash.confirm.title-named", "name", selection->front().displayName())
+                                   : i18n::trp("trash.confirm.title-items", static_cast<long>(selection->size()));
   }
   Label* titleLabel = nullptr;
   Label* message = nullptr;
@@ -123,10 +141,14 @@ void TrashController::openEmptyTrash(std::optional<std::vector<luciole::Director
   Flex* buttonRow = nullptr;
   auto buttons = ui::row(
       {.out = &buttonRow, .align = FlexAlign::Center, .justify = FlexJustify::End, .gap = Style::spaceSm},
-      ui::button({.text = "Cancel", .variant = ButtonVariant::Default, .onClick = [this] { m_page.dismissPopup(); }}),
+      ui::button(
+          {.text = i18n::tr("common.cancel"),
+           .variant = ButtonVariant::Default,
+           .onClick = [this] { m_page.dismissPopup(); }}
+      ),
       ui::button(
           {.out = &confirm,
-           .text = selection ? "Delete" : "Empty Trash",
+           .text = selection ? i18n::tr("trash.confirm.delete") : i18n::tr("trash.empty.confirm"),
            .enabled = false,
            .variant = ButtonVariant::Destructive,
            .onClick = [this] { confirmEmptyTrash(); }}
@@ -139,14 +161,14 @@ void TrashController::openEmptyTrash(std::optional<std::vector<luciole::Director
       ),
       ui::label(
           {.out = &message,
-           .text = outsideTrash ? "Preparing deletion…" : "Reading Trash…",
+           .text = outsideTrash ? i18n::tr("trash.status.preparing-deletion") : i18n::tr("trash.status.reading"),
            .maxWidth = width - 24.0F,
            .maxLines = 4,
            .configure = [](Label& label) { label.setUseMarkup(false); }}
       ),
       ui::label(
           {.out = &size,
-           .text = "Size: calculating…",
+           .text = i18n::tr("trash.size.calculating"),
            .fontSize = Style::fontSizeCaption,
            .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
            .maxWidth = width - 24.0F,
@@ -179,9 +201,12 @@ void TrashController::openEmptyTrash(std::optional<std::vector<luciole::Director
     if (!(outsideTrash    ? emptyTrash.prepareDeletion(std::move(*selection))
               : selection ? emptyTrash.prepareSelection(std::move(*selection))
                           : emptyTrash.prepare())) {
-      message->setText("Another deletion is still finishing.");
+      message->setText(i18n::tr("trash.busy.deletion"));
+      return std::nullopt;
     }
+    return m_emptyTrash->id();
   }
+  return std::nullopt;
 }
 
 bool TrashController::key(const KeyboardEvent& event) {
@@ -232,14 +257,14 @@ void TrashController::emptyTrashChanged(OperationJob& job) {
       return std::ranges::count(snapshot.results, outcome, &luciole::EmptyTrashResult::outcome);
     };
     const auto done = count(luciole::EmptyTrashOutcome::Deleted);
-    std::string message = std::format("{} item{} permanently deleted", done, done == 1 ? "" : "s");
+    std::string message = i18n::trp("trash.toast.deleted", done);
     for (const auto& [outcome, label] :
-         {std::pair{luciole::EmptyTrashOutcome::Skipped, "skipped"},
-          std::pair{luciole::EmptyTrashOutcome::Failed, "failed"},
-          std::pair{luciole::EmptyTrashOutcome::Cancelled, "cancelled"},
-          std::pair{luciole::EmptyTrashOutcome::Unconfirmed, "could not be confirmed"}}) {
+         {std::pair{luciole::EmptyTrashOutcome::Skipped, "trash.count.skipped"},
+          std::pair{luciole::EmptyTrashOutcome::Failed, "trash.count.failed"},
+          std::pair{luciole::EmptyTrashOutcome::Cancelled, "trash.count.cancelled"},
+          std::pair{luciole::EmptyTrashOutcome::Unconfirmed, "trash.count.unconfirmed"}}) {
       if (const auto amount = count(outcome); amount != 0) {
-        message += std::format(" · {} {}", amount, label);
+        message += " · " + i18n::tr(label, "count", amount);
       }
     }
     const auto error = std::ranges::find_if(snapshot.results, [](const auto& item) { return item.error.has_value(); });
@@ -254,9 +279,10 @@ void TrashController::emptyTrashChanged(OperationJob& job) {
       browser.open(luciole::Location::trash());
     }
   } else if (snapshot.status == luciole::EmptyTrashStatus::Error && job.takeResult()) {
+    const auto error = luciole::fileErrorText(snapshot.error);
     m_page.actionError(
-        std::string(snapshot.selection ? "Could not delete selected items: " : "Could not empty Trash: ")
-        + luciole::fileErrorText(snapshot.error)
+        snapshot.selection ? i18n::tr("trash.error.delete-failed", "error", error)
+                           : i18n::tr("trash.error.empty-failed", "error", error)
     );
   }
 }
@@ -270,33 +296,30 @@ void TrashController::syncEmptyTrash() {
   if (snapshot.status == luciole::EmptyTrashStatus::Ready) {
     const auto count = snapshot.results.size();
     if (count == 0) {
-      m_emptyTrashMessage->setText("Trash is already empty.");
+      m_emptyTrashMessage->setText(i18n::tr("trash.empty.already-empty"));
     } else if (snapshot.selection) {
       m_emptyTrashMessage->setText(
-          count == 1 ? "This item will be permanently deleted. This cannot be undone."
-                     : "These items will be permanently deleted. This cannot be undone."
+          count == 1 ? i18n::tr("trash.confirm.message-one") : i18n::tr("trash.confirm.message-many")
       );
     } else {
-      m_emptyTrashMessage->setText(
-          std::format(
-              "Permanently delete {} item{} and their contents? This cannot be undone.", count, count == 1 ? "" : "s"
-          )
-      );
+      m_emptyTrashMessage->setText(i18n::trp("trash.empty.message", static_cast<long>(count)));
     }
     m_emptyTrashConfirm->setEnabled(emptyTrash.canEmpty());
   } else if (snapshot.status == luciole::EmptyTrashStatus::Error) {
+    const auto error = luciole::fileErrorText(snapshot.error);
     m_emptyTrashMessage->setText(
-        std::string(snapshot.outsideTrash ? "Could not prepare deletion: " : "Could not read Trash: ")
-        + luciole::fileErrorText(snapshot.error)
+        snapshot.outsideTrash ? i18n::tr("trash.error.prepare-failed", "error", error)
+                              : i18n::tr("trash.error.read-failed", "error", error)
     );
     m_emptyTrashConfirm->setEnabled(false);
   }
-  std::string sizeText = "Size: calculating…";
+  std::string sizeText = i18n::tr("trash.size.calculating");
   if (snapshot.size) {
     const luciole::GString value(g_format_size_full(*snapshot.size, G_FORMAT_SIZE_IEC_UNITS));
-    sizeText = std::format("Size: {}{}", snapshot.sizeIncomplete ? "at least " : "", value.get());
+    sizeText = snapshot.sizeIncomplete ? i18n::tr("trash.size.at-least", "size", value.get())
+                                       : i18n::tr("trash.size.value", "size", value.get());
   } else if (!emptyTrash.busy()) {
-    sizeText = "Size unavailable";
+    sizeText = i18n::tr("trash.size.unavailable");
   }
   m_emptyTrashSize->setText(sizeText);
   m_page.popupSurface()->requestLayout();
@@ -309,29 +332,38 @@ void TrashController::trashChanged(OperationJob& job) {
   if (trash.busy() || trash.canTrash() || !job.takeResult()) {
     return;
   }
+  const bool undo = job.historyReplay() == HistoryReplay::Undo;
   if (snapshot.status == luciole::TrashStatus::Error) {
-    m_page.actionError("Could not move to Trash: " + luciole::fileErrorText(snapshot.error));
+    const auto error = luciole::fileErrorText(snapshot.error);
+    m_page.actionError(
+        undo ? i18n::tr("trash.error.restore-failed", "error", error)
+             : i18n::tr("trash.error.move-failed", "error", error)
+    );
   } else if (snapshot.status == luciole::TrashStatus::Cancelled) {
-    m_page.actionError("Move to Trash cancelled.");
+    m_page.actionError(undo ? i18n::tr("trash.toast.restore-cancelled") : i18n::tr("trash.toast.move-cancelled"));
   } else if (snapshot.status == luciole::TrashStatus::Finished) {
-    const auto done =
-        std::ranges::count(snapshot.results, luciole::TrashOutcome::Trashed, &luciole::TrashResult::outcome);
+    const auto done = std::ranges::count(
+        snapshot.results, undo ? luciole::TrashOutcome::Restored : luciole::TrashOutcome::Trashed,
+        &luciole::TrashResult::outcome
+    );
     const auto failed =
         std::ranges::count(snapshot.results, luciole::TrashOutcome::Failed, &luciole::TrashResult::outcome);
     const auto cancelled =
         std::ranges::count(snapshot.results, luciole::TrashOutcome::Cancelled, &luciole::TrashResult::outcome);
-    std::string message = std::format("{} item{} moved to Trash", done, done == 1 ? "" : "s");
+    std::string message = undo ? i18n::trp("trash.toast.restored", done) : i18n::trp("trash.toast.trashed", done);
     if (failed != 0) {
-      message += std::format(" · {} failed", failed);
+      message += " · " + i18n::tr("trash.count.failed", "count", failed);
     }
     if (cancelled != 0) {
-      message += std::format(" · {} cancelled", cancelled);
+      message += " · " + i18n::tr("trash.count.cancelled", "count", cancelled);
     }
     const auto error =
         std::ranges::find_if(snapshot.results, [](const auto& result) { return result.error.has_value(); });
     if (error != snapshot.results.end()) {
-      message +=
-          std::format(" · {}: {}", error->source.displayName().value_or("Item"), luciole::fileErrorText(*error->error));
+      message += std::format(
+          " · {}: {}", error->source.displayName().value_or(i18n::tr("trash.receipt.item")),
+          luciole::fileErrorText(*error->error)
+      );
     }
     m_page.actionError(std::move(message));
     m_page.browser().refresh();

@@ -24,6 +24,33 @@
 namespace {
   constexpr std::uint32_t kFuse = 0x65735546;
 
+  bool prepareCatalogueIcons(luciole::BrowseCatalogue& catalogue, GCancellable* cancellable) {
+    luciole::FileIconPool icons;
+    std::unordered_map<std::string, std::uint32_t> types;
+    catalogue.icons.push_back(luciole::localFileIcon());
+    catalogue.iconIndices.reserve(catalogue.items.size());
+    for (const auto& item : catalogue.items) {
+      if (g_cancellable_is_cancelled(cancellable)) {
+        return false;
+      }
+      std::uint32_t index = 0;
+      if (item.type == luciole::FileType::Regular && !item.symlink) {
+        const luciole::GString type(g_content_type_guess(catalogue.names.c_str() + item.offset, nullptr, 0, nullptr));
+        if (type) {
+          const auto [found, inserted] =
+              types.try_emplace(type.get(), static_cast<std::uint32_t>(catalogue.icons.size()));
+          if (inserted) {
+            // A null name keeps launcher artwork and file contents behind the ordinary detailed-facts query.
+            catalogue.icons.push_back(icons.getLocal(nullptr, G_FILE_TYPE_REGULAR, type.get(), *catalogue.folder));
+          }
+          index = found->second;
+        }
+      }
+      catalogue.iconIndices.push_back(index);
+    }
+    return true;
+  }
+
   // Filesystems whose per-file calls may block on a network or a userspace server keep GIO's enumeration, which
   // reads every fact on its worker; deferred access checks would otherwise run on the main thread.
   bool remoteFilesystem(const struct statfs& info) {
@@ -93,35 +120,6 @@ namespace {
     std::unordered_map<uid_t, luciole::InternedText> m_users;
     std::unordered_map<gid_t, luciole::InternedText> m_groups;
   };
-
-  // GLib's read_hidden_file: one name per line of the folder's .hidden file.
-  std::unordered_set<std::string> hiddenNames(int folder) {
-    std::unordered_set<std::string> names;
-    const int fd = ::openat(folder, ".hidden", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-      return names;
-    }
-    std::string contents;
-    char buffer[4096];
-    for (;;) {
-      const auto count = ::read(fd, buffer, sizeof(buffer));
-      if (count <= 0) {
-        break;
-      }
-      contents.append(buffer, static_cast<std::size_t>(count));
-    }
-    ::close(fd);
-    std::size_t start = 0;
-    while (start <= contents.size()) {
-      const auto end = contents.find('\n', start);
-      names.emplace(contents.substr(start, end == std::string::npos ? std::string::npos : end - start));
-      if (end == std::string::npos) {
-        break;
-      }
-      start = end + 1;
-    }
-    return names;
-  }
 
   struct Folder {
     std::string path;
@@ -222,6 +220,34 @@ namespace {
   };
 } // namespace
 
+std::unordered_set<std::string> luciole::readHiddenNames(int folder) {
+  std::unordered_set<std::string> names;
+  const int fd = ::openat(folder, ".hidden", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    return names;
+  }
+  std::string contents;
+  char buffer[4096];
+  for (;;) {
+    const auto count = ::read(fd, buffer, sizeof(buffer));
+    if (count <= 0) {
+      break;
+    }
+    contents.append(buffer, static_cast<std::size_t>(count));
+  }
+  ::close(fd);
+  std::size_t start = 0;
+  while (start <= contents.size()) {
+    const auto end = contents.find('\n', start);
+    names.emplace(contents.substr(start, end == std::string::npos ? std::string::npos : end - start));
+    if (end == std::string::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  return names;
+}
+
 luciole::NativeListing
 luciole::listNativeFolder(const std::string& path, std::size_t entryLimit, GCancellable* cancellable, bool catalogue) {
   NativeListing result;
@@ -261,7 +287,7 @@ luciole::listNativeFolder(const std::string& path, std::size_t entryLimit, GCanc
   };
   struct stat parentInfo{};
   folder.mountRoot = path == "/" || (::fstatat(fd, "..", &parentInfo, 0) == 0 && parentInfo.st_dev != folder.device);
-  const auto hidden = hiddenNames(fd);
+  const auto hidden = readHiddenNames(fd);
   Names names;
   FileIconPool icons;
   if (!catalogue) {
@@ -274,7 +300,9 @@ luciole::listNativeFolder(const std::string& path, std::size_t entryLimit, GCanc
       .inode = folderInfo.st_ino,
       .names = {},
       .items = {},
-      .displayNames = {}
+      .displayNames = {},
+      .iconIndices = {},
+      .icons = {}
   };
   constexpr unsigned kRequired = STATX_TYPE
       | STATX_MODE
@@ -437,6 +465,9 @@ luciole::listNativeFolder(const std::string& path, std::size_t entryLimit, GCanc
     }
     browse.items.shrink_to_fit();
     browse.names.shrink_to_fit();
+    if (!prepareCatalogueIcons(browse, cancellable)) {
+      return {};
+    }
     result.catalogue = std::move(browse);
   }
   return result;

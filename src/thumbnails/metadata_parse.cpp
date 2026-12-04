@@ -1,7 +1,9 @@
 #include "fs/gio_ptr.h"
+#include "i18n/i18n.h"
 #include "thumbnails/metadata_probe.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <format>
@@ -76,15 +78,15 @@ namespace {
   }
   std::string bitrate(double bits) {
     if (bits >= 1'000'000) {
-      return std::format("{:.1f} Mbit/s", bits / 1'000'000);
+      return i18n::tr("properties.media.mbit-value", "value", std::format("{:.1f}", bits / 1'000'000));
     }
-    return std::format("{:.1f} kbit/s", bits / 1000);
+    return i18n::tr("properties.media.kbit-value", "value", std::format("{:.1f}", bits / 1000));
   }
   void video(MetadataFields& fields, const Json& stream) {
-    add(fields, "Video codec", text(stream, "codec_name"));
+    add(fields, i18n::tr("properties.media.video-codec"), text(stream, "codec_name"));
     const auto width = number(stream, "width"), height = number(stream, "height");
     if (width && height && *width > 0 && *height > 0) {
-      add(fields, "Frame size", std::format("{:.0f} × {:.0f} px", *width, *height));
+      add(fields, i18n::tr("properties.media.frame-size"), std::format("{:.0f} × {:.0f} px", *width, *height));
     }
     const auto rate = text(stream, "avg_frame_rate");
     const auto slash = rate.find('/');
@@ -94,17 +96,18 @@ namespace {
       if (numerator && denominator && *numerator > 0 && *denominator > 0) {
         const double framesPerSecond = *numerator / *denominator;
         if (std::isfinite(framesPerSecond) && framesPerSecond <= 1'000'000) {
-          add(fields, "Frame rate", std::format("{:.3f} fps", framesPerSecond));
+          add(fields, i18n::tr("properties.media.frame-rate"),
+              i18n::tr("properties.media.fps-value", "value", std::format("{:.3f}", framesPerSecond)));
         }
       }
     }
-    add(fields, "Pixel format", text(stream, "pix_fmt"), false);
+    add(fields, i18n::tr("properties.media.pixel-format"), text(stream, "pix_fmt"), false);
     const auto space = text(stream, "color_space");
     if (space != "unknown" && space != "unspecified") {
-      add(fields, "Color space", space, false);
+      add(fields, i18n::tr("properties.media.color-space"), space, false);
     }
     if (const auto frames = number(stream, "nb_frames"); frames && *frames > 0) {
-      add(fields, "Frames", std::format("{:.0f}", *frames), false);
+      add(fields, i18n::tr("properties.media.frames"), std::format("{:.0f}", *frames), false);
     }
     const auto side = stream.find("side_data_list");
     if (side != stream.end() && side->is_array()) {
@@ -114,7 +117,7 @@ namespace {
         if (angle != item.end() && angle->is_number()) {
           const auto rotation = angle->get<double>();
           if (std::isfinite(rotation) && std::abs(rotation) <= 3600 && rotation != 0) {
-            add(fields, "Rotation", std::format("{:.0f}°", rotation));
+            add(fields, i18n::tr("properties.media.rotation"), std::format("{:.0f}°", rotation));
             break;
           }
         }
@@ -122,9 +125,9 @@ namespace {
     }
   }
   void audio(MetadataFields& fields, const Json& stream) {
-    add(fields, "Audio codec", text(stream, "codec_name"));
+    add(fields, i18n::tr("properties.media.audio-codec"), text(stream, "codec_name"));
     if (const auto rate = number(stream, "sample_rate"); rate && *rate > 0) {
-      add(fields, "Sample rate", std::format("{:.0f} Hz", *rate));
+      add(fields, i18n::tr("properties.media.sample-rate"), std::format("{:.0f} Hz", *rate));
     }
     auto channels = text(stream, "channel_layout");
     if (channels.empty()) {
@@ -132,12 +135,13 @@ namespace {
         channels = std::format("{:.0f}", *count);
       }
     }
-    add(fields, "Channels", channels);
+    add(fields, i18n::tr("properties.media.channels"), channels);
     if (const auto bits = number(stream, "bits_per_sample"); bits && *bits > 0) {
-      add(fields, "Audio depth", std::format("{:.0f}-bit", *bits), false);
+      add(fields, i18n::tr("properties.media.audio-depth"),
+          i18n::tr("properties.media.bit-depth-value", "value", std::format("{:.0f}", *bits)), false);
     }
     if (const auto bits = number(stream, "bit_rate"); bits && *bits > 0) {
-      add(fields, "Audio bitrate", bitrate(*bits), false);
+      add(fields, i18n::tr("properties.media.audio-bitrate"), bitrate(*bits), false);
     }
   }
 } // namespace
@@ -154,13 +158,13 @@ luciole::MetadataFields luciole::parseMediaMetadata(std::string_view data) {
   const auto format = root.find("format");
   std::optional<double> length;
   if (format != root.end() && format->is_object()) {
-    add(fields, "Container", text(*format, "format_long_name"));
+    add(fields, i18n::tr("properties.media.container"), text(*format, "format_long_name"));
     length = number(*format, "duration");
     if (length) {
-      add(fields, "Duration", duration(*length));
+      add(fields, i18n::tr("properties.media.duration"), duration(*length));
     }
     if (const auto bits = number(*format, "bit_rate"); bits && *bits > 0) {
-      add(fields, "Bitrate", bitrate(*bits), false);
+      add(fields, i18n::tr("properties.media.bitrate"), bitrate(*bits), false);
     }
   }
   bool seenVideo = false, seenAudio = false;
@@ -182,7 +186,7 @@ luciole::MetadataFields luciole::parseMediaMetadata(std::string_view data) {
       if (!length && (kind == "audio" || (kind == "video" && !cover))) {
         length = number(stream, "duration");
         if (length) {
-          add(fields, "Duration", duration(*length));
+          add(fields, i18n::tr("properties.media.duration"), duration(*length));
         }
       }
     }
@@ -193,14 +197,14 @@ luciole::MetadataFields luciole::parseMediaMetadata(std::string_view data) {
       for (const auto& [name, value] : tags->items()) {
         const luciole::GString lower(g_ascii_strdown(name.c_str(), -1));
         const std::string_view key(lower.get());
-        const char* label = key == "title" ? "Title"
-            : key == "artist"              ? "Artist"
-            : key == "album"               ? "Album"
-            : key == "track"               ? "Track"
-            : key == "date"                ? "Date"
-                                           : nullptr;
-        if (label && value.is_string()) {
-          add(fields, label, value.get_ref<const std::string&>(), false);
+        const char* labelKey = key == "title" ? "properties.media.title"
+            : key == "artist"                 ? "properties.media.artist"
+            : key == "album"                  ? "properties.media.album"
+            : key == "track"                  ? "properties.media.track"
+            : key == "date"                   ? "properties.media.date"
+                                              : nullptr;
+        if (labelKey && value.is_string()) {
+          add(fields, i18n::tr(labelKey), value.get_ref<const std::string&>(), false);
         }
       }
     }
@@ -230,10 +234,19 @@ luciole::MetadataFields luciole::parsePdfMetadata(std::string_view data) {
     data.remove_prefix(end + 1);
   }
   MetadataFields fields;
-  for (const auto* key : {"Pages", "Page size", "PDF version", "Encrypted", "Title", "Author"}) {
-    const auto found = values.find(key);
+  // pdfinfo field names, then the label key shown for them.
+  constexpr std::array<std::pair<std::string_view, const char*>, 6> pdfFields{{
+      {"Pages", "properties.document.pages"},             // check-i18n:ignore-line
+      {"Page size", "properties.document.page-size"},     // check-i18n:ignore-line
+      {"PDF version", "properties.document.pdf-version"}, // check-i18n:ignore-line
+      {"Encrypted", "properties.document.encrypted"},     // check-i18n:ignore-line
+      {"Title", "properties.media.title"},                // check-i18n:ignore-line
+      {"Author", "properties.document.author"},           // check-i18n:ignore-line
+  }};
+  for (const auto& [key, labelKey] : pdfFields) {
+    const auto found = values.find(std::string(key));
     if (found != values.end()) {
-      add(fields, key, found->second, std::string_view(key) == "Pages" || std::string_view(key) == "Page size");
+      add(fields, i18n::tr(labelKey), found->second, key == "Pages" || key == "Page size"); // check-i18n:ignore-line
     }
   }
   return fields;

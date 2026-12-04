@@ -52,12 +52,15 @@ namespace {
     writer.submit(
         {{P::Density, luciole::ViewDensity::Compact},
          {P::FilenameTruncation, luciole::FilenameTruncation::Middle},
+         {P::DateFormat, luciole::DateFormat::Iso},
+         {P::TimeFormat, luciole::TimeFormat::Hour24},
          {P::ShowSizeCaption, false},
          {P::ShowEmblems, true},
          {P::ShowBackups, true},
          {P::SingleClickLocationEdit, false},
          {P::SwitchToNewTab, true},
          {P::ConfirmPermanentDeletion, true},
+         {P::ConfirmDriveRemoval, true},
          {P::SidebarTree, false},
          {P::ShowNetwork, true},
          {P::ExpandableFolders, true}}
@@ -65,6 +68,8 @@ namespace {
     writer.submit(
         {{P::Density, luciole::ViewDensity::Comfortable},
          {P::FilenameTruncation, luciole::FilenameTruncation::End},
+         {P::DateFormat, luciole::DateFormat::Relative},
+         {P::TimeFormat, luciole::TimeFormat::Hour12},
          {P::ShowSizeCaption, true},
          {P::ShowTypeCaption, true},
          {P::ShowModifiedCaption, true},
@@ -73,6 +78,7 @@ namespace {
          {P::SingleClickLocationEdit, true},
          {P::SwitchToNewTab, false},
          {P::ConfirmPermanentDeletion, false},
+         {P::ConfirmDriveRemoval, false},
          {P::SidebarTree, true},
          {P::ShowNetwork, false},
          {P::ExpandableFolders, false}}
@@ -89,7 +95,12 @@ namespace {
     writer.saveShowHidden(false);
     writer.saveSort({luciole::SortField::Name, true, true});
     writer.saveSort({luciole::SortField::Size, false, true});
-    const luciole::SortOptions finalSort{luciole::SortField::Type, true, false};
+    const luciole::SortOptions finalSort{
+        .field = luciole::SortField::Type,
+        .descending = true,
+        .directoriesFirst = false,
+        .grouping = luciole::Grouping::Modified
+    };
     writer.saveSort(finalSort);
     writer.saveDetailsColumns({true, false, true});
     writer.saveDetailsColumns({false, true, false});
@@ -98,16 +109,17 @@ namespace {
     writer.saveColumnOrder(
         {luciole::DetailsColumn::Size, luciole::DetailsColumn::Type, luciole::DetailsColumn::Modified,
          luciole::DetailsColumn::Accessed, luciole::DetailsColumn::Created, luciole::DetailsColumn::Owner,
-         luciole::DetailsColumn::Group, luciole::DetailsColumn::Permissions, luciole::DetailsColumn::Location}
+         luciole::DetailsColumn::Group, luciole::DetailsColumn::Permissions, luciole::DetailsColumn::Location,
+         luciole::DetailsColumn::Items}
     );
     const luciole::DetailsColumnOrder finalOrder{luciole::DetailsColumn::Modified, luciole::DetailsColumn::Size,
                                                  luciole::DetailsColumn::Type,     luciole::DetailsColumn::Accessed,
                                                  luciole::DetailsColumn::Created,  luciole::DetailsColumn::Owner,
                                                  luciole::DetailsColumn::Group,    luciole::DetailsColumn::Permissions,
-                                                 luciole::DetailsColumn::Location};
+                                                 luciole::DetailsColumn::Location, luciole::DetailsColumn::Items};
     writer.saveColumnOrder(finalOrder);
-    writer.saveColumnWidths({400, 200, 100, 180, 156, 156, 128, 128, 112, 260});
-    const luciole::DetailsColumnWidths finalWidths{640, 192, 96, 224, 156, 156, 128, 128, 112, 260};
+    writer.saveColumnWidths({400, 200, 100, 180, 156, 156, 128, 128, 112, 260, 96});
+    const luciole::DetailsColumnWidths finalWidths{640, 192, 96, 224, 156, 156, 128, 128, 112, 260, 96};
     writer.saveColumnWidths(finalWidths);
     writer.saveInteraction(luciole::ActivationMode::SingleClick, luciole::TypingMode::Search);
     writer.saveInteraction(luciole::ActivationMode::DoubleClick, luciole::TypingMode::Typeahead);
@@ -123,6 +135,7 @@ namespace {
         && loaded->browser.singleClickLocationEdit
         && !loaded->browser.switchToNewTab
         && !loaded->browser.confirmPermanentDeletion
+        && !loaded->browser.confirmDriveRemoval
         && loaded->browser.gridIconSize == 64
         && loaded->browser.thumbnails.policy == luciole::ThumbnailPolicy::All
         && loaded->browser.thumbnails.cacheMiB == 64
@@ -139,7 +152,8 @@ namespace {
         && loaded->browser.typingMode == luciole::TypingMode::Typeahead
         && loaded->browser.presentation
             == luciole::BrowsePresentation(
-                luciole::ViewDensity::Comfortable, {true, true, true}, false, luciole::FilenameTruncation::End
+                luciole::ViewDensity::Comfortable, {true, true, true}, false, true, luciole::FilenameTruncation::End,
+                luciole::DateFormat::Relative, luciole::TimeFormat::Hour12
             )
     );
     std::ifstream base(paths.base);

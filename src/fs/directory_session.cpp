@@ -2,11 +2,13 @@
 
 #include "fs/background_job.h"
 #include "fs/custom_icons.h"
+#include "fs/filename.h"
 #include "fs/gio_interop.h"
 #include "fs/heap_trim.h"
 #include "fs/native_listing.h"
 #include "fs/network_listing.h"
 #include "fs/system_mounts.h"
+#include "i18n/i18n.h"
 
 #include <algorithm>
 #include <bit>
@@ -75,6 +77,8 @@ namespace {
   // Local folders derive icons from the content type instead; see FileIconPool::getLocal.
   constexpr const char* kIconAttribute = G_FILE_ATTRIBUTE_STANDARD_ICON;
   constexpr const char* kTrashAttributes = G_FILE_ATTRIBUTE_TRASH_ORIG_PATH "," G_FILE_ATTRIBUTE_TRASH_DELETION_DATE;
+  // When a Recent item was last used; GVfs's recent backend reports it.
+  constexpr const char* kRecentModified = "recent::modified";
   constexpr int kBatchSize = 64;
   // Delay between a change notification and its rescan; slow scans extend it up to the maximum.
   constexpr std::chrono::milliseconds kMonitorDelay{80};
@@ -98,7 +102,6 @@ namespace {
   constexpr std::size_t kLinkWorkers = 2;
   // Beyond this many waiting passes the oldest is dropped, and its links keep the kind they were published with.
   constexpr std::size_t kMaxWaitingLinkPasses = 64;
-  constexpr std::string_view kEntryLimitMessage = "Tree entry limit reached. Open this folder to see all items.";
 
   void closeEnumerator(GFileEnumerator* enumerator) {
     if (enumerator == nullptr || g_file_enumerator_is_closed(enumerator)) {
@@ -240,6 +243,29 @@ namespace {
   };
 } // namespace
 
+namespace {
+  // A Recent item stands for its target file. Its folder is shown as context, and the time it was last used, which
+  // Recent sorts by, is its access time.
+  void readRecentItem(GFileInfo* info, luciole::DirectoryEntry& entry) {
+    if (const auto used = luciole::infoUint64(info, kRecentModified)) {
+      entry.details.accessedSeconds = used;
+    }
+    const char* target = luciole::infoString(info, G_FILE_ATTRIBUTE_STANDARD_TARGET_URI);
+    if (target == nullptr) {
+      return;
+    }
+    try {
+      auto location = luciole::Location::fromUri(target);
+      const auto parent = location.parent();
+      const auto path = parent ? parent->nativePath() : std::nullopt;
+      entry.setParentDisplayName(path ? luciole::filenameDisplayText(*path) : "");
+      entry.setShortcutTarget(std::move(location));
+    } catch (const std::invalid_argument&) {
+      // A malformed target leaves the item without a file to open; it is never guessed from its name.
+    }
+  }
+} // namespace
+
 namespace luciole {
   luciole::DirectoryEntry readEntry(
       GFileInfo* info, const std::shared_ptr<const luciole::Location>& folder, luciole::FileIconPool& icons, bool local,
@@ -279,6 +305,9 @@ namespace luciole {
       entry.setTrash(std::move(trash));
     }
     entry.details = readEntryMetadata(info);
+    if (folder->isRecent()) {
+      readRecentItem(info, entry);
+    }
     entry.setIdentity(readFileIdentity(info));
     if (const auto size = infoUint64(info, G_FILE_ATTRIBUTE_STANDARD_SIZE); size && *size <= G_MAXINT64) {
       entry.size = size;
@@ -645,12 +674,27 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
             } else if (error != nullptr) {
               request->scan->accessError = fileError(*error);
             }
+            if (request->scan->folder->isAdmin()) {
+              if (info) {
+                state->queryFilesystem();
+              } else {
+                request->scan->filesystemPending = false;
+                request->scan->filesystemError = request->scan->accessError;
+              }
+            }
             state->metadataCompleted();
           }
           g_clear_error(&error);
         },
         new Request{.state = weak_from_this(), .scan = scan}
     );
+    if (!scan->folder->isAdmin()) {
+      queryFilesystem();
+    }
+  }
+
+  void queryFilesystem() {
+    const auto file = gioFile(*snapshot.location);
     g_file_query_filesystem_info_async(
         file.get(), kFilesystemAttributes, G_PRIORITY_DEFAULT, scan->cancellable.get(),
         [](GObject* source, GAsyncResult* result, gpointer data) {
@@ -745,7 +789,8 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
       return;
     }
     const auto file = gioFile(*snapshot.location);
-    if (snapshot.location->isNetworkDiscovery()) {
+    // Discovery and Recent change without any local file changing, so only their providers can report changes.
+    if (snapshot.location->isNetworkDiscovery() || snapshot.location->isRecent()) {
       monitorPending = true;
       monitorToken = CancelToken{};
       runJob<GioPtr<GFileMonitor>>(
@@ -772,9 +817,10 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
                   owner->schedule();
                 }
               } else {
-                owner->snapshot.monitorError = result
-                    ? FileError{FileErrorKind::Unsupported, "Network changes cannot be monitored; refresh to update."}
-                    : result.error();
+                owner->snapshot.monitorError = !result ? result.error()
+                    : owner->snapshot.location->isRecent()
+                    ? FileError{FileErrorKind::Unsupported, i18n::tr("location.monitor.recent-unsupported")}
+                    : FileError{FileErrorKind::Unsupported, i18n::tr("location.monitor.network-unsupported")};
               }
               owner->notify();
             } else if (result && *result) {
@@ -787,8 +833,8 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     if (!g_file_is_native(file.get())) {
       snapshot.monitorError = FileError{
           .kind = FileErrorKind::Unsupported,
-          .message = snapshot.location->isTrash() ? "Refresh to update the Trash view."
-                                                  : "Remote change monitoring is not implemented yet."
+          .message = snapshot.location->isTrash() ? i18n::tr("location.monitor.trash-refresh")
+                                                  : i18n::tr("location.monitor.remote-unsupported")
       };
       return;
     }
@@ -884,7 +930,7 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
                 state->monitor.reset();
               }
               state->snapshot.monitorError =
-                  FileError{FileErrorKind::Unsupported, "Refresh to update this network folder."};
+                  FileError{FileErrorKind::Unsupported, i18n::tr("location.monitor.network-refresh")};
             } else if (!state->monitor) {
               state->watch();
             }
@@ -896,7 +942,10 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
       if (!monitor) {
         watch();
       }
-      queryMetadata();
+      // Each administrator request can authorize separately, so listing must succeed before metadata starts.
+      if (!scan->folder->isAdmin()) {
+        queryMetadata();
+      }
       enumerate();
     }
     notify();
@@ -971,7 +1020,7 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     }
     const auto listedScan = scan;
     if (listing.limited) {
-      complete(FileError{FileErrorKind::Unsupported, std::string(kEntryLimitMessage)});
+      complete(FileError{FileErrorKind::Unsupported, i18n::tr("location.listing.tree-limit")});
     } else {
       complete(std::nullopt);
     }
@@ -1477,6 +1526,9 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     if (scan->trash) {
       attributes.append(",").append(kTrashAttributes);
     }
+    if (scan->folder->isRecent()) {
+      attributes.append(",").append(kRecentModified);
+    }
     g_file_enumerate_children_async(
         scan->parent.get(), attributes.c_str(), G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, G_PRIORITY_DEFAULT,
         scan->cancellable.get(),
@@ -1547,7 +1599,7 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
                 state->append(G_FILE_INFO(item->data));
               }
               if (limited) {
-                state->complete(FileError{FileErrorKind::Unsupported, std::string(kEntryLimitMessage)});
+                state->complete(FileError{FileErrorKind::Unsupported, i18n::tr("location.listing.tree-limit")});
               } else if (!prefetch) {
                 state->nextBatch();
               }
@@ -1640,7 +1692,7 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
     }
     snapshot.error = std::move(error);
     if (snapshot.location->isTrash() && snapshot.error && snapshot.error->kind == FileErrorKind::Unsupported) {
-      snapshot.error->message = "Trash browsing is unavailable. The desktop trash service is not accessible.";
+      snapshot.error->message = i18n::tr("location.listing.trash-unavailable");
     }
     snapshot.status = snapshot.error ? DirectoryStatus::Error : DirectoryStatus::Ready;
     if (snapshot.error) {
@@ -1648,6 +1700,9 @@ struct luciole::DirectorySession::State : std::enable_shared_from_this<State> {
       invalidateMetadata(false);
     } else {
       publishMetadata();
+      if (scan->folder->isAdmin()) {
+        queryMetadata();
+      }
     }
     const auto published = scan;
     notify();

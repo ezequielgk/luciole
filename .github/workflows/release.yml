@@ -1,230 +1,123 @@
 name: Release
 
-# Package the prebuilt binary as a versioned tarball and publish it as a GitHub release.
-# Push a tag such as v0.1.0 (matching VERSION) or run the workflow manually to build
-# the current commit and create the release for it.
-
 on:
   push:
-    tags: ["v*"]
-  workflow_dispatch:
-    inputs:
-      version:
-        description: Version to release; must match VERSION (defaults to VERSION)
-        required: false
-        type: string
+    tags:
+      - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  package:
-    name: Package and publish tarball
+  verify:
+    name: Verify release signature
     runs-on: ubuntu-latest
-    container:
-      image: archlinux:latest
-    # The container runs as root while the workspace belongs to the runner user, so
-    # bash is requested explicitly and git needs a safe.directory entry below.
-    defaults:
-      run:
-        shell: bash
-    env:
-      INPUT_VERSION: ${{ inputs.version }}
+    outputs:
+      commit: ${{ steps.signature.outputs.commit }}
+      tag_object: ${{ steps.signature.outputs.tag_object }}
+
     steps:
-      - name: Install build dependencies
-        run: |
-          pacman -Syu --noconfirm --needed \
-            base-devel git meson ninja pkgconf github-cli zstd \
-            wayland wayland-protocols \
-            libglvnd freetype2 fontconfig noto-fonts \
-            cairo pango harfbuzz \
-            libxkbcommon glib2 glib-networking gvfs dbus shared-mime-info \
-            gdk-pixbuf2 glycin libheif libwebp librsvg libpng \
-            tomlplusplus acl libarchive xz curl libxml2 \
-            nlohmann-json stb \
-            python ffmpeg ffmpegthumbnailer poppler 7zip
-
-      - uses: actions/checkout@v6
-
-      - name: Mark workspace as safe for git
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Resolve version
-        id: version
-        run: |
-          set -euo pipefail
-          pkg_version="$(tr -d '[:space:]' < VERSION)"
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            tag="$GITHUB_REF_NAME"
-            if [[ "$tag" != v* ]]; then
-              echo "error: release tags must look like v0.1.0 (got '$tag')" >&2
-              exit 1
-            fi
-            version="${tag#v}"
-            if [[ "$version" != "$pkg_version" ]]; then
-              echo "error: tag $tag does not match VERSION ($pkg_version); bump VERSION first" >&2
-              exit 1
-            fi
-          else
-            version="${INPUT_VERSION:-$pkg_version}"
-            version="${version#v}"
-            if [[ "$version" != "$pkg_version" ]]; then
-              echo "error: requested version $version does not match VERSION ($pkg_version); bump VERSION first" >&2
-              exit 1
-            fi
-            tag="v$version"
-          fi
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
-            echo "error: '$version' is not a version of the form 1.2.3 or 1.2.3-rc1" >&2
-            exit 1
-          fi
-          {
-            echo "version=$version"
-            echo "tag=$tag"
-            echo "revision=${GITHUB_SHA:0:12}"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Configure
-        env:
-          REVISION: ${{ steps.version.outputs.revision }}
-        run: |
-          # Same release configuration as `just configure release`, with an install
-          # prefix of /usr so the staged tree drops straight into a system root.
-          meson setup build-release \
-            --buildtype=release \
-            -Db_lto=true \
-            --prefix=/usr \
-            -Dtests=disabled \
-            -Dnative_optimizations=false \
-            -Dbuild_revision="$REVISION"
-
-      - name: Build
-        run: meson compile -C build-release luciole
-
-      - name: Stage install tree
-        run: DESTDIR="$PWD/stage" meson install --no-rebuild -C build-release
-
-      - name: Smoke test
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          REVISION: ${{ steps.version.outputs.revision }}
-        run: |
-          # --version never opens a window, so it verifies the binary links and reports
-          # the version metadata baked into the release.
-          actual="$(stage/usr/bin/luciole --version)"
-          echo "$actual"
-          expected="luciole $VERSION ($REVISION)"
-          if [[ "$actual" != "$expected" ]]; then
-            echo "error: expected '$expected'" >&2
-            exit 1
-          fi
-
-      - name: Create tarball
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          REVISION: ${{ steps.version.outputs.revision }}
-        run: |
-          set -euo pipefail
-          root="luciole-${VERSION}-x86_64-linux-gnu"
-          tarball="${root}.tar.gz"
-          mkdir -p "dist/$root"
-          cp -a stage/. "dist/$root/"
-          cat > "dist/$root/INSTALL.txt" <<EOF
-          Luciole ${VERSION} (x86_64 Linux, GNU libc)
-          Built from ${GITHUB_REPOSITORY} commit ${REVISION} on $(date -u +%Y-%m-%d).
-
-          Fork release: this version number belongs to ${GITHUB_REPOSITORY}, not to
-          upstream noctalia-dev/luciole, which publishes no tags or releases.
-
-          Install into /usr so the desktop entry, icon, D-Bus services and portal
-          backend land in their expected paths:
-
-            sudo tar -xzf ${tarball} -C /
-
-          Or run it in place without installing:
-
-            ./usr/bin/luciole
-
-          Runtime libraries are not bundled. Install the Wayland, GLib/GIO, Cairo,
-          Pango, HarfBuzz, gdk-pixbuf, libarchive, libcurl, libxml2, freetype2 and
-          toml++ packages of your distribution first (see PACKAGING.md).
-
-          License: MIT, see usr/share/licenses/luciole/LICENSE
-          EOF
-          tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$tarball" "$root"
-          (cd dist && sha256sum "$tarball" > SHA256SUMS)
-          ls -lh dist
-
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
-          TAG: ${{ steps.version.outputs.tag }}
-          UPSTREAM_REPO: noctalia-dev/luciole
-        run: |
-          set -euo pipefail
-          # Release numbers belong to this fork; upstream publishes no tags or releases,
-          # so the note keeps the two version spaces from being confused.
-          notes_file="$RUNNER_TEMP/release-notes.md"
-          {
-            echo "> **Versioning note.** \`${GITHUB_REPOSITORY}\` is a fork of"
-            echo "> [\`${UPSTREAM_REPO}\`](https://github.com/${UPSTREAM_REPO}) that publishes its own releases."
-            echo "> \`${VERSION}\` is this fork's version number: it does not correspond to an upstream"
-            echo "> release, and upstream does not publish tags or releases."
-            echo
-            echo "Packaged from commit [\`${GITHUB_SHA:0:12}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})"
-            echo "as \`luciole-${VERSION}-x86_64-linux-gnu.tar.gz\`."
-            echo
-            echo "### Changes"
-            echo
-          } > "$notes_file"
-          if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
-            -f tag_name="$TAG" \
-            -f target_commitish="$GITHUB_SHA" \
-            --jq .body >> "$notes_file"; then
-            echo "_The changelog could not be generated; see the commit history for this tag._" >> "$notes_file"
-          fi
-
-          # Generated notes only list merged pull requests, and this fork lands upstream
-          # work as merges, so add the plain commit list since the previous release.
-          prev_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=1" --jq '.[0].tag_name // ""' || true)"
-          if [[ -n "$prev_tag" && "$prev_tag" != "$TAG" ]]; then
-            {
-              echo
-              echo "### Commits since \`$prev_tag\`"
-              echo
-            } >> "$notes_file"
-            gh api "repos/${GITHUB_REPOSITORY}/compare/${prev_tag}...${GITHUB_SHA}" \
-              --jq '.commits[] | "- [`\(.sha[0:7])`](\(.html_url)) `\(.commit.message | split("\n")[0])`"' \
-              >> "$notes_file" || true
-          fi
-
-          args=(--title "Luciole $VERSION (fork)" --notes-file "$notes_file")
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            args+=(--verify-tag)
-          else
-            # Manual runs release the checked-out commit under a new tag.
-            args+=(--target "$GITHUB_SHA")
-          fi
-          if [[ "$VERSION" == *-* ]]; then
-            args+=(--prerelease)
-          fi
-          gh release create "$TAG" \
-            "dist/luciole-${VERSION}-x86_64-linux-gnu.tar.gz" \
-            dist/SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" \
-            "${args[@]}"
-
-      - name: Upload tarball artifact
-        uses: actions/upload-artifact@v7
+      - name: Check out trusted release policy
+        uses: actions/checkout@v6
         with:
-          name: luciole-tarball
-          path: |
-            dist/*.tar.gz
-            dist/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 14
+          ref: ${{ github.event.repository.default_branch }}
+          path: policy
+          persist-credentials: false
+
+      - name: Check out triggering commit and tags
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify approved OpenPGP signature and release version
+        id: signature
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          python3 policy/.github/workflows/scripts/verify_release_tag.py verify \
+            --policy policy --repository source \
+            --tag "$RELEASE_TAG" --expected-commit "$RELEASE_COMMIT" \
+            --github-output "$GITHUB_OUTPUT"
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out verified release commit
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          fetch-depth: 0 # release notes need full history and tags
+          persist-credentials: false
+
+      - name: Create release archive
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p ../luciole-release
+          rsync -a \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='nix' \
+            --exclude='flake.nix' \
+            --exclude='flake.lock' \
+            --exclude='result*' \
+            ./ ../luciole-release/
+          tar -C .. -czf "luciole-${RELEASE_TAG}.tar.gz" luciole-release/
+          cp "luciole-${RELEASE_TAG}.tar.gz" luciole-latest.tar.gz
+
+      - name: Generate release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Prefer the previous tag on the same history; otherwise the most recent other tag.
+          prev_tag=$(git describe --tags --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null || true)
+          if [[ -z "$prev_tag" ]]; then
+            prev_tag=$(git tag --sort=-version:refname | grep -vxF "$RELEASE_TAG" | head -n1 || true)
+          fi
+          if [[ -z "$prev_tag" ]]; then
+            range="$(git rev-list --max-parents=0 HEAD)..${RELEASE_TAG}"
+            since_label="project start"
+          else
+            range="${prev_tag}..${RELEASE_TAG}"
+            since_label="$prev_tag"
+          fi
+          {
+            printf '# Release %s\n\n' "$RELEASE_TAG"
+            printf '## Changes since %s\n\n' "$since_label"
+            git log "$range" --pretty=format:"- %s ([%h](https://github.com/${GITHUB_REPOSITORY}/commit/%H)) by %an"
+            printf '\n'
+          } > release_notes.md
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERIFIED_TAG_OBJECT: ${{ needs.verify.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          remote_tag=$(git ls-remote --exit-code --refs origin "refs/tags/$RELEASE_TAG")
+          if [[ "$remote_tag" != "$VERIFIED_TAG_OBJECT"$'\t'"refs/tags/$RELEASE_TAG" ]]; then
+            printf 'Release tag changed after signature verification.\n' >&2
+            exit 1
+          fi
+          assets=("luciole-${RELEASE_TAG}.tar.gz" luciole-latest.tar.gz)
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            printf 'GitHub release %s already exists; refreshing assets only.\n' "$RELEASE_TAG"
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            exit 0
+          fi
+          gh release create "$RELEASE_TAG" --verify-tag --notes-file release_notes.md "${assets[@]}"

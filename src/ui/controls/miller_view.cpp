@@ -4,6 +4,7 @@
 #include "core/input/key_symbols.h"
 #include "cursor-shape-v1-client-protocol.h"
 #include "fs/location.h"
+#include "i18n/i18n.h"
 #include "ui/browser/file_view_metrics.h"
 #include "ui/builders.h"
 
@@ -25,6 +26,10 @@ MillerView::MillerView(
       return;
     }
     if (data.button == BTN_RIGHT && context) {
+      // Empty space after the columns belongs to the deepest folder.
+      if (focus) {
+        focus(m_columns.columns().size() - 1);
+      }
       context(std::nullopt, data.sceneX, data.sceneY);
     } else if (data.button == BTN_LEFT) {
       m_columns.active().model().clearSelection();
@@ -67,6 +72,35 @@ VirtualGridView* MillerView::view(std::size_t index) const {
   return found == m_views.end() ? nullptr : found->second.grid;
 }
 VirtualGridView* MillerView::focusedView() const { return view(m_columns.focused()); }
+void MillerView::setRenamingEntry(std::optional<luciole::EntryId> entry) {
+  if (m_renamingEntry == entry) {
+    return;
+  }
+  m_renamingEntry = entry;
+  for (std::size_t i = 0; i < m_columns.columns().size(); ++i) {
+    const auto found = m_views.find(m_columns.columns()[i]->id);
+    if (found == m_views.end()) {
+      continue;
+    }
+    found->second.adapter->setRenamingEntry(i == m_columns.focused() ? m_renamingEntry : std::nullopt);
+  }
+}
+std::optional<LayoutRect> MillerView::entryNameRect(luciole::EntryId id, float singleLineHeight) const {
+  if (m_columns.focused() >= m_columns.columns().size()) {
+    return std::nullopt;
+  }
+  const auto found = m_views.find(m_columns.columns()[m_columns.focused()]->id);
+  return found == m_views.end() ? std::nullopt : found->second.adapter->entryNameRect(id, singleLineHeight);
+}
+LayoutRect MillerView::viewportRect() const {
+  if (m_viewport == nullptr) {
+    return {};
+  }
+  float x = 0.0F;
+  float y = 0.0F;
+  Node::absolutePosition(m_viewport, x, y);
+  return {x, y, m_viewport->width(), m_viewport->height()};
+}
 std::optional<std::size_t> MillerView::columnAt(float x, float y) const {
   if (!visible() || !m_viewport->containsScenePoint(x, y)) {
     return std::nullopt;
@@ -175,8 +209,9 @@ void MillerView::synchronize() {
         )
     );
     grid->scrollView().setReserveScrollbarGutter(true);
-    grid->scrollView().setViewportPaddingH(4);
+    grid->scrollView().setViewportPaddingH(0);
     grid->scrollView().setViewportPaddingV(4);
+    grid->setContentInsetH(luciole::fileListInset(true));
     grid->focusArea()->setRetainsFocusOnPointerRelease(true);
     grid->focusArea()->setTextInputClient(textInputClient);
     grid->focusArea()->setOnFocusGain([this, id] {
@@ -200,7 +235,7 @@ void MillerView::synchronize() {
     handle->setZIndex(5);
     handle->setFocusable(true);
     handle->setTabStop(true);
-    handle->setTooltip("Resize column; Left/Right adjusts, Home resets");
+    handle->setTooltip(i18n::tr("view.column.resize-tooltip"));
     handle->setCursorShape(WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COL_RESIZE);
     handle->setOnPress([this, id](const InputArea::PointerData& data) {
       const auto index = indexOf(id);
@@ -289,7 +324,7 @@ void MillerView::synchronize() {
     view.adapter->setPresentation(presentation, snapshot.metadata.filesystem.readOnly);
     view.adapter->setRowIconSize(iconSize);
     const bool context = (column.browser->searchRecursive() && !column.browser->searchQuery().empty())
-        || (snapshot.location && snapshot.location->isTrash());
+        || (snapshot.location && (snapshot.location->isTrash() || snapshot.location->isRecent()));
     const float rowHeight =
         luciole::fileRowHeight(presentation, context, luciole::millerRowIconSize(presentation, iconSize));
     if (rowHeight != view.rowHeight) {
@@ -305,6 +340,7 @@ void MillerView::synchronize() {
     }
     view.adapter->setActivationMode(activationMode);
     view.adapter->setColumnActive(i == m_columns.focused());
+    view.adapter->setRenamingEntry(i == m_columns.focused() ? m_renamingEntry : std::nullopt);
     std::optional<luciole::EntryId> path;
     if (i + 1 < m_columns.columns().size() && model.selection().selected.size() == 1) {
       const auto id = *model.selection().selected.begin();
@@ -337,24 +373,15 @@ void MillerView::doLayout(Renderer& renderer) {
   const auto& columns = m_columns.columns();
   std::vector<float> widths;
   widths.reserve(columns.size());
+  // Columns keep their widths; a chain narrower than the view leaves empty space at its end.
   const float automaticLimit = std::min(width(), std::max(160.0F, width() * 0.5F));
-  std::size_t automatic = 0;
   m_extent = 0;
   for (const auto& column : columns) {
     const float span = column->fixedWidth ? column->width : std::min(column->width, automaticLimit);
     widths.push_back(span);
     m_extent += span;
-    automatic += column->fixedWidth ? 0U : 1U;
   }
-  const float spare = m_columns.enabled() ? std::max(0.0F, width() - m_extent) : 0;
-  for (std::size_t i = 0; i < widths.size(); ++i) {
-    if (automatic > 0 && !columns[i]->fixedWidth) {
-      widths[i] += spare / static_cast<float>(automatic);
-    } else if (automatic == 0 && i + 1 == widths.size()) {
-      widths[i] += spare;
-    }
-  }
-  m_extent += spare;
+  const float mirror = std::max(m_extent, width());
   if (m_layoutWidth != width()) {
     m_layoutWidth = width();
     m_reveal = true;
@@ -409,7 +436,7 @@ void MillerView::doLayout(Renderer& renderer) {
     const bool last = i + 1 == columns.size();
     const float columnWidth = widths[i];
     auto& view = m_views.at(column.id);
-    const float x = (Style::rtl() ? m_extent - start - columnWidth : start) - m_offset;
+    const float x = (Style::rtl() ? mirror - start - columnWidth : start) - m_offset;
     const bool visible = x < width() && x + columnWidth > 0;
     view.root->setVisible(visible);
     view.grid->setAdapter(visible ? view.adapter.get() : nullptr);
@@ -432,11 +459,11 @@ void MillerView::doLayout(Renderer& renderer) {
     const bool loading =
         snapshot.status == luciole::DirectoryStatus::Loading || snapshot.status == luciole::DirectoryStatus::Idle;
     view.notice->setText(
-        loading              ? (network ? "Finding network locations…" : "Loading…")
+        loading              ? i18n::tr(network ? "view.placeholder.finding-network" : "view.placeholder.loading")
             : snapshot.error ? snapshot.error->message
-            : network        ? "No network locations found"
-            : deviceRoot     ? "Device locked or transfer disabled"
-                             : "This folder is empty"
+            : network        ? i18n::tr("view.placeholder.no-network")
+            : deviceRoot     ? i18n::tr("view.placeholder.device-locked")
+                             : i18n::tr("view.placeholder.empty-folder")
     );
     view.notice->setVisible(empty);
     if (empty) {

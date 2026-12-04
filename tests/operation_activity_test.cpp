@@ -1,3 +1,4 @@
+#include "app/job_activity.h"
 #include "app/operation_hub.h"
 #include "event_loop/glib_poll_source.h"
 #include "fs/gio_interop.h"
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <glib.h>
+#include <optional>
 #include <semaphore>
 #include <stdexcept>
 #include <string_view>
@@ -123,6 +125,21 @@ namespace {
             std::array{activity(ActivityState::Succeeded, true), activity(ActivityState::Partial, true)}
         )
     );
+
+    // The toolbar bar averages running jobs and ignores finished ones, but only while every running job knows its
+    // progress: one unknown job would make the average a guess.
+    auto copying = activity(ActivityState::Working, false);
+    copying.progress = 0.2F;
+    auto archiving = activity(ActivityState::Working, false);
+    archiving.progress = 0.6F;
+    auto done = activity(ActivityState::Succeeded, true);
+    done.progress = 1.0F;
+    const auto average =
+        luciole::runningProgress(std::array{copying, archiving, done, activity(ActivityState::Succeeded, true)});
+    TEST_CHECK(average.has_value());
+    TEST_NEAR(*average, 0.4F, 0.001F);
+    TEST_CHECK(!luciole::runningProgress(std::array{copying, activity(ActivityState::Working, false)}));
+    TEST_CHECK(!luciole::runningProgress(std::array{done}));
   }
 
   void removableFlushActivity(Pump& pump) {
@@ -180,6 +197,7 @@ namespace {
       pump.until([&] { return devService.flushPhase() == luciole::TransferFlush::Device; });
       const auto devActivity = devWorkspace.hub.activities().front();
       TEST_CHECK(devActivity.state == ActivityState::Working && devActivity.summary == "Writing to device…");
+      TEST_CHECK(!devActivity.progress && devActivity.progressText.empty() && !devActivity.info.contains("Progress"));
       TEST_CHECK(devActivity.canCancel && devWorkspace.hub.cancelActivity(devJob->id()));
       devRelease.release();
       pump.until([&] { return !devService.busy(); });
@@ -246,6 +264,200 @@ namespace {
       TEST_CHECK(archWorkspace.hub.activities().front().state == ActivityState::Succeeded);
     }
   }
+  // Inline transfer presentation for each measurement state: scanning, measured, lower bound, incomplete 99% cap,
+  // long durations and unmeasured items.
+  void transferMetersLine() {
+    const auto render = [](const luciole::TransferProgress& progress) {
+      luciole::JobActivity activity;
+      applyTransferMeters(progress, activity);
+      return activity;
+    };
+    luciole::TransferProgress scanning;
+    scanning.estimating = true;
+    const auto scanActivity = render(scanning);
+    TEST_CHECK(
+        scanActivity.statusRight == "Measuring size…"
+        && scanActivity.progressPending
+        && !scanActivity.progress
+        && scanActivity.progressText == "…"
+    );
+    luciole::TransferProgress measured{
+        .bytes = 1024,
+        .completed = 0,
+        .total = 2,
+        .bytesTotal = 4096,
+        .bytesPerSecond = 1024,
+        .etaBytesPerSecond = {},
+        .files = 1,
+        .filesTotal = 3,
+        .current = "a.txt"
+    };
+    // GLib separates a size from its unit with a no-break space.
+    const auto live = render(measured);
+    TEST_CHECK(
+        live.statusRight == "1.0\u00a0KiB/s"
+        && live.detailLeft == "1.0 / 4.0\u00a0KiB · 1/3 files"
+        && live.detailRight == "3s left"
+        && live.currentItem == "a.txt"
+        && live.progressText == "25%"
+        && live.progress.has_value()
+    );
+    measured.partial = true;
+    const auto bounded = render(measured);
+    TEST_CHECK(
+        bounded.detailLeft == "1.0 / 4.0\u00a0KiB+ · 1/3+ files"
+        && bounded.detailRight == "~3s left"
+        && bounded.progressText == "25%"
+    );
+    // Incomplete work close to 100% keeps its real fraction in the model but never displays "100%".
+    measured.partial = false;
+    measured.bytes = 4095;
+    const auto almost = render(measured);
+    TEST_CHECK(almost.detailRight == "<1s left" && almost.progressText == "99%");
+    // Once bytes surpass a bounded partial lower bound, the bar drops its fraction instead of claiming 100%.
+    measured.partial = true;
+    measured.bytes = 5000;
+    const auto exceeded = render(measured);
+    TEST_CHECK(!exceeded.progress && exceeded.progressText.empty());
+    // Long durations roll into minutes, hours and days; smoothed etaBytesPerSecond drives remaining time.
+    luciole::TransferProgress longRun{
+        .bytes = 0,
+        .completed = 0,
+        .total = 1,
+        .bytesTotal = 333 * 1024,
+        .bytesPerSecond = 4096,
+        .etaBytesPerSecond = 1024,
+        .files = 0,
+        .filesTotal = 1,
+        .current = "archive.img"
+    };
+    const auto mins = render(longRun);
+    TEST_CHECK(mins.statusRight == "4.0\u00a0KiB/s" && mins.detailRight == "5m 33s left");
+    longRun.bytesTotal = (3600 + 38 * 60) * 1024ULL;
+    TEST_CHECK(render(longRun).detailRight == "1h 38m left");
+    longRun.bytesTotal = (24 + 16) * 3600ULL * 1024ULL;
+    TEST_CHECK(render(longRun).detailRight == "1d 16h left");
+    longRun.partial = true;
+    TEST_CHECK(render(longRun).detailRight == "~1d 16h left");
+    // A partial lower bound keeps showing the real completed file count once it passes the scan limit.
+    longRun.files = 200;
+    longRun.filesTotal = 20;
+    TEST_CHECK(render(longRun).detailLeft.contains("200/20+ files"));
+    luciole::TransferProgress unmeasured;
+    unmeasured.bytes = 1024;
+    unmeasured.completed = 1;
+    unmeasured.total = 2;
+    const auto fallback = render(unmeasured);
+    TEST_CHECK(fallback.detailLeft == "1.0\u00a0KiB transferred · 1 of 2 items" && fallback.progressText == "50%");
+  }
+  // Measured totals, inline Option B fields and details text during copy, final device write and completion.
+  void transferProgressActivity(Pump& pump) {
+    // Mid-transfer snapshot: determinate bar below 100%, compact ratio and current item populated inline.
+    {
+      Fixture liveFixture;
+      std::ofstream(liveFixture.root / "chunked.bin") << std::string(8192, 'x');
+      std::binary_semaphore secondChunk(0), proceed(0);
+      unsigned writes = 0;
+      Workspace liveWorkspace;
+      luciole::transfer::WritebackOps liveOps{
+          .copyRange = [](int, int, std::size_t) -> ssize_t {
+            errno = EOPNOTSUPP;
+            return -1;
+          },
+          .writeChunk = [&](int fd, const void* data, std::size_t length) -> ssize_t {
+            ++writes;
+            if (writes == 2) {
+              // Chunk 1 has returned and been credited to work.bytes; pause before writing chunk 2.
+              secondChunk.release();
+              TEST_CHECK(proceed.try_acquire_for(std::chrono::seconds(10)));
+            }
+            const std::size_t chunk = writes == 1 && length > 2048 ? 2048 : length;
+            return ::write(fd, data, chunk);
+          },
+          .allowClone = false
+      };
+      auto liveJob =
+          liveWorkspace.hub.create<luciole::TransferService>(liveWorkspace.page, JobScope::Follow, std::move(liveOps));
+      auto& liveService = liveJob->service<luciole::TransferService>();
+      TEST_CHECK(liveService.start(
+          {{liveFixture.at("chunked.bin")}, liveFixture.at("destination"), luciole::TransferAction::Copy}
+      ));
+      TEST_CHECK(secondChunk.try_acquire_for(std::chrono::seconds(10)));
+      const auto mid = liveWorkspace.hub.activities().front();
+      TEST_CHECK(!mid.finished && mid.progress.has_value() && *mid.progress > 0.2F && *mid.progress < 0.3F);
+      TEST_CHECK(mid.progressText == "25%");
+      TEST_CHECK(mid.detailLeft.contains(" / ") && mid.currentItem == "chunked.bin");
+      TEST_CHECK(mid.info.contains("Transferred") && !mid.info.contains("Progress"));
+      proceed.release();
+      pump.until([&] { return !liveService.busy(); });
+    }
+    // Zero-payload folder (empty files) progresses by measured files rather than staying stuck at 0%.
+    {
+      Fixture emptyFixture;
+      fs::create_directories(emptyFixture.root / "empty_dir");
+      std::ofstream(emptyFixture.root / "empty_dir/a");
+      std::ofstream(emptyFixture.root / "empty_dir/b");
+      Workspace emptyWorkspace;
+      auto emptyJob = emptyWorkspace.hub.create<luciole::TransferService>(emptyWorkspace.page, JobScope::Follow);
+      auto& emptyService = emptyJob->service<luciole::TransferService>();
+      TEST_CHECK(emptyService.start(
+          {{emptyFixture.at("empty_dir")}, emptyFixture.at("destination"), luciole::TransferAction::Copy}
+      ));
+      pump.until([&] { return !emptyService.busy(); });
+      const auto measuredEmpty = emptyService.progress();
+      TEST_CHECK(measuredEmpty.bytesTotal == 0 && measuredEmpty.filesTotal == 2 && measuredEmpty.files == 2);
+    }
+    Fixture fixture;
+    fixture.write("payload");
+    std::binary_semaphore release(0);
+    Workspace workspace;
+    luciole::transfer::WritebackOps ops{
+        .removable = [](int, dev_t) { return true; },
+        .sync = [&](int) { TEST_CHECK(release.try_acquire_for(std::chrono::seconds(10))); }
+    };
+    auto job = workspace.hub.create<luciole::TransferService>(workspace.page, JobScope::Follow, std::move(ops));
+    auto& service = job->service<luciole::TransferService>();
+    TEST_CHECK(service.start({{fixture.at("payload")}, fixture.at("destination"), luciole::TransferAction::Copy}));
+    pump.until([&] { return service.flushPhase() == luciole::TransferFlush::Final; });
+    const auto activity = workspace.hub.activities().front();
+    const auto measured = service.progress();
+    TEST_CHECK(measured.total == 1 && measured.completed == 1);
+    TEST_CHECK(measured.filesTotal == 1 && measured.files == 1);
+    TEST_CHECK(measured.bytesTotal == measured.bytes && measured.bytes > 0 && !measured.estimating);
+    // The writeback phase has no measurable denominator: the row shows its flush summary and both the
+    // row and Details omit progress/percentage, because a full bar would claim a write that has not landed yet.
+    TEST_CHECK(activity.writingToDevice && activity.statusRight == "Writing to device…");
+    TEST_CHECK(activity.info.contains("Transferred") && !activity.info.contains("Progress"));
+    TEST_CHECK(!activity.progress && activity.progressText.empty());
+    release.release();
+    pump.until([&] { return !service.busy(); });
+    // A finished job keeps its measured fields and gains the elapsed time; live meters belong to
+    // a running job, so its row still shows the summary.
+    const auto done = workspace.hub.activities().front();
+    TEST_CHECK(done.state == ActivityState::Succeeded && done.statusRight.empty() && done.progressText.empty());
+    TEST_CHECK(done.info.contains("Elapsed") && done.info.contains("Transferred"));
+  }
+
+  // A paused row must say so where it renders the speed, and drop the time left it no longer has.
+  void pausedActivity(Pump& pump) {
+    Fixture fixture;
+    fs::create_directory(fixture.root / "tree");
+    for (int i = 0; i < 400; ++i) {
+      std::ofstream(fixture.root / (std::string("tree/leaf") + std::to_string(i))) << "x";
+    }
+    Workspace workspace;
+    auto job = workspace.hub.create<luciole::TransferService>(workspace.page);
+    auto& service = job->service<luciole::TransferService>();
+    TEST_CHECK(service.start({{fixture.at("tree")}, fixture.at("destination"), luciole::TransferAction::Copy}));
+    service.pause();
+    const auto paused = workspace.hub.activities().front();
+    TEST_CHECK(paused.paused && paused.canPause && paused.state == ActivityState::Paused);
+    TEST_CHECK(paused.statusRight == "Paused" && paused.detailRight.empty() && paused.summary.starts_with("Paused · "));
+    TEST_CHECK(workspace.hub.resumeActivity(job->id()) && !service.paused());
+    service.cancel();
+    pump.until([&] { return !service.busy(); });
+  }
+
   void batchRenameHistory(Pump& pump) {
     Fixture fixture;
     fixture.write("a");
@@ -1024,7 +1236,7 @@ namespace {
         {{fixture.at("success"), fixture.at("missing")}, fixture.at("destination"), luciole::TransferAction::Copy}
     ));
     auto live = workspace.hub.activities();
-    TEST_CHECK(live.size() == 1 && !live[0].finished && live[0].canCancel && !live[0].progress);
+    TEST_CHECK(live.size() == 1 && !live[0].finished && live[0].canCancel);
     pump.until([&] { return service.conflict().has_value(); });
     const auto destination = fixture.root / "destination";
     const auto held = fixture.root / "held-destination";
@@ -1291,6 +1503,61 @@ namespace {
     const auto results = workspace.hub.activities();
     TEST_CHECK(results.size() == 1 && results[0].finished && results[0].state == ActivityState::Cancelled);
   }
+  void meteredArchiveActivity(Pump& pump) {
+    Fixture fixture;
+    {
+      std::ofstream out(fixture.root / "bulk.bin", std::ios::binary);
+      const std::string block(1 << 20, 'B');
+      for (int i = 0; i < 128; ++i) {
+        out << block;
+      }
+    }
+    luciole::ArchiveService writer;
+    TEST_CHECK(writer.compress({fixture.at("bulk.bin")}, fixture.at("bulk.tar"), luciole::ArchiveFormat::Tar));
+    pump.until([&] { return !writer.busy(); });
+    TEST_CHECK(!writer.error());
+    Workspace workspace;
+    auto job = workspace.hub.create<luciole::ArchiveService>(workspace.page);
+    auto& archive = job->service<luciole::ArchiveService>();
+    TEST_CHECK(archive.extract(fixture.at("bulk.tar"), fixture.at("out")));
+    pump.until([&] {
+      return archive.totalBytes() > 0 && archive.totalItems() > 0;
+    }); // Both denominators land before payload is written.
+    std::optional<luciole::JobActivity> live;
+    pump.until([&] {
+      const auto activities = workspace.hub.activities();
+      if (!activities.empty() && activities.front().progress) {
+        live = activities.front();
+        return true;
+      }
+      return !archive.busy();
+    });
+    TEST_CHECK(live && live->progress >= 0.0F && live->progress <= 1.0F);
+    TEST_CHECK(live && !live->progressText.empty() && live->detailLeft.contains(" of "));
+    TEST_CHECK(live && live->statusRight.contains("Extracting"));
+    pump.until([&] { return !archive.busy(); });
+    TEST_CHECK(!archive.error() && fs::exists(fixture.root / "out/bulk.bin"));
+    auto batchJob = workspace.hub.create<luciole::ArchiveService>(workspace.page);
+    auto& batch = batchJob->service<luciole::ArchiveService>();
+    fs::create_directory(fixture.root / "batch-out");
+    TEST_CHECK(batch.extractMany({fixture.at("bulk.tar")}, fixture.at("batch-out")));
+    std::optional<luciole::JobActivity> batchMid;
+    pump.until([&] {
+      if (batch.totalBytes() > 0) {
+        for (const auto& activity : workspace.hub.activities()) {
+          if (activity.id == batchJob->id()) {
+            batchMid = activity;
+          }
+        }
+        return true;
+      }
+      return !batch.busy();
+    });
+    // A batch row keeps the per-archive fraction even while its running child publishes byte meters.
+    TEST_CHECK(batchMid && batchMid->detailLeft.empty() && batchMid->statusRight.empty() && batchMid->progress);
+    pump.until([&] { return !batch.busy(); });
+    TEST_CHECK(!batch.error() && fs::exists(fixture.root / "batch-out/bulk/bulk.bin"));
+  }
   void cancelledPacedTransferCleanup(Pump& pump) {
     Fixture fixture;
     {
@@ -1352,6 +1619,28 @@ namespace {
     });
     TEST_CHECK(found != activities.end() && found->report->contains(stagePath));
   }
+
+  void detachedPreparingRenameCommit(Pump& pump) {
+    Fixture fixture;
+    fixture.write("before.txt");
+    Workspace workspace;
+    auto job = workspace.hub.create<luciole::RenameService>(workspace.page, JobScope::Page);
+    auto& service = job->service<luciole::RenameService>();
+    TEST_CHECK(service.prepare(fixture.at("before.txt")));
+    // Follow and queue the rename via whenIdle while Preparing (simulating focus loss or tab switch before prepare).
+    workspace.hub.follow(*job);
+    job->whenIdle([](OperationJob& done) {
+      auto& renamer = done.service<luciole::RenameService>();
+      if (renamer.canRename()) {
+        (void)renamer.rename("after.txt");
+      }
+    });
+    job.reset();
+    pump.until([&] { return !workspace.hub.busy(); });
+    workspace.hub.update(workspace.window);
+    TEST_CHECK(!fs::exists(fixture.root / "before.txt") && fs::exists(fixture.root / "after.txt"));
+    TEST_CHECK(workspace.hub.canUndo());
+  }
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1367,12 +1656,16 @@ int main(int argc, char** argv) {
   TEST_CHECK(argc == 1);
   activityAttention();
   removableFlushActivity(pump);
+  transferMetersLine();
+  transferProgressActivity(pump);
+  pausedActivity(pump);
   overwriteHistory(pump);
   trashMoveNotifications(pump, false);
   transferLifecycle(pump);
   conflictCancelAndRehome(pump);
   historyAndInspection(pump);
   cancelledArchive(pump);
+  meteredArchiveActivity(pump);
   batchArchiveActivity(pump);
   preparedJobCompletion(pump);
   boundedReports(pump);
@@ -1391,5 +1684,6 @@ int main(int argc, char** argv) {
   ancestorTransferHistory(pump, luciole::TransferAction::Move);
   copyCleanupReport(pump);
   cancelledPacedTransferCleanup(pump);
+  detachedPreparingRenameCommit(pump);
   pump.until([] { return !luciole::CopyReceipt::cleanupPending() && !luciole::transfer::cleanupPending(); });
 }

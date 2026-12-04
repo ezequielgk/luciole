@@ -21,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <string>
 #include <string_view>
 #include <variant>
 
@@ -73,6 +74,11 @@ public:
   // The operation can currently be stopped through the activity controls.
   bool cancellable() const;
   void cancel();
+  // Transfers that park their worker at checkpoints; pause and resume apply only while pausable or paused.
+  bool pausable() const;
+  bool paused() const;
+  void pause();
+  void resume();
   // The restore, archive or transfer conflict waiting for an answer.
   std::optional<luciole::TransferConflict> conflict() const;
   bool resolve(std::uint64_t id, luciole::TransferConflictChoice choice, bool applyToAll = false);
@@ -175,11 +181,13 @@ public:
   bool canUndo() const;
   bool canRedo() const;
   bool batchRenameHistory() const { return m_batchRenameReceipt != nullptr; }
-  std::string_view historyLabel(bool redo) const;
+  std::string historyLabel(bool redo) const;
   bool replayHistory(luciole::TabId page, bool redo);
   std::vector<luciole::JobActivity> activities() const;
   std::shared_ptr<const std::string> activityReport(luciole::JobId id) const;
   bool cancelActivity(luciole::JobId id);
+  bool pauseActivity(luciole::JobId id);
+  bool resumeActivity(luciole::JobId id);
   void clearFinishedActivities();
 
 private:
@@ -187,6 +195,7 @@ private:
   void changed(OperationJob& job);
   void notify(luciole::TabId page, OperationJob& job);
   bool retained(const OperationJob& job) const;
+  bool hasHistory() const;
   void recordHistory(OperationJob& job);
   void notifyActivity();
 
@@ -200,6 +209,7 @@ private:
   std::shared_ptr<const luciole::CreateReceipt> m_createReceipt;
   std::shared_ptr<const luciole::MoveReceipt> m_moveReceipt;
   std::shared_ptr<const luciole::CopyReceipt> m_copyReceipt;
+  std::shared_ptr<const luciole::TrashReceipt> m_trashReceipt;
   luciole::CreateKind m_createKind = luciole::CreateKind::Folder;
   std::uint64_t m_historyGeneration = 0;
   bool m_historyRedo = false;
@@ -228,7 +238,7 @@ public:
   bool owns(const OperationJob& job) const { return m_hub.owner(job) == m_page; }
   // False once the page left its window (closed tab or pane, closed window): its dialogs close for good.
   bool attached() const { return m_hub.attached(m_page); }
-  std::string_view historyLabel(bool redo) const { return m_hub.historyLabel(redo); }
+  std::string historyLabel(bool redo) const { return m_hub.historyLabel(redo); }
   // An owned job by id, or null.
   OperationJob* find(luciole::JobId id) const {
     auto* job = m_hub.find(id);

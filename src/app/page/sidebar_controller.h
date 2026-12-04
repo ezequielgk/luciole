@@ -23,6 +23,7 @@ namespace luciole {
   struct Bookmark;
   struct PinSlot;
   struct BrowserSettings;
+  struct Drive;
 } // namespace luciole
 
 class AnimationManager;
@@ -124,6 +125,7 @@ private:
   void resize(int width, bool persist);
   void openDrive(const std::string& key);
   void removeDrive(const std::string& key);
+  void beginDriveRemoval(const luciole::Drive& selected);
   void openDriveMenu(const std::string& key, float x, float y);
   // Recounts the trash for the trash place's empty or full icon.
   void refreshTrashAvailability();
@@ -152,6 +154,7 @@ private:
   bool m_sidebarTree = false;
   bool m_showDrives = true;
   bool m_showNetwork = true;
+  bool m_showRecent = true;
   bool m_removingDrive = false;
   int m_sidebarStartWidth = luciole::kDefaultSidebarWidth;
   int m_sidebarStartVisibleWidth = luciole::kDefaultSidebarWidth;

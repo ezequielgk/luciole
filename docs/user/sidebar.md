@@ -40,19 +40,31 @@ A place's **Move Up** and **Move Down** carry it across a separator. The folder 
 
 Choose **Change Icon…** in a bookmark's context menu and pick a [Tabler icon](https://tabler.io/icons). The icon is not shared with other applications. Choose **Reset to Default** to restore the standard icon.
 
+## Recent
+
+**Recent** follows **Home** in Places (or comes first when Home is not pinned) and lists the files you used last. It is not a pin: it cannot be moved, renamed or unpinned. **Hide Recent** in its context menu or **Settings → Appearance → Sidebar → Show Recent** hides or restores it. See [Recent](recent.md).
+
 ## Show or hide Network
 
 In the flat sidebar, the **Remote** section lists **Network** followed by mounted and configured network shares, and appears whenever it has at least one row. In the folder tree, **Network**, mounted shares and configured system automounts appear at the end of **Folders**. **Settings → Appearance → Sidebar → Show Network** or Network's **Hide Network** menu item hides or restores **Network** in both sidebar modes while keeping mounted and configured shares visible. See [network folders](network.md).
 
 ## Use Drives
 
-In the flat sidebar, **Drives** starts with File System (`/`), followed by internal partitions and other local volumes. Attached USB drives, SD cards, phones, cameras and optical media appear in a separate **Removable** section below **Drives** whenever one or more are connected, and mounted or configured network shares appear under **Remote**. **Settings → Appearance → Sidebar → Show Drives** controls all drive, removable and share rows. The folder tree lists mounted drives and configured system automounts under **Folders** without section headings. System mounts such as `/home` and bind mounts are not listed.
+In the flat sidebar, **Drives** starts with File System (`/`), followed by internal partitions and other local volumes. Attached USB drives, SD cards, phones, cameras and optical media appear in a separate **Removable** section below **Drives** whenever one or more are connected, and mounted or configured network shares appear under **Remote**. **Settings → Appearance → Sidebar → Show Drives** controls all drive, removable and share rows. Rows that remain visible in the same section keep their relative order when a drive or share is mounted or unmounted. The folder tree lists only mounted drives and configured system automounts under **Folders** without section headings. System mounts such as `/home` and bind mounts are not listed.
 
 A mounted drive shows a bar of used space under its row, red at 90% used or more. Unmounted drives and filesystems that report no size have no bar. Hovering a mounted drive shows its mountpoint and free space.
 
 Right-click a mounted drive for **Open**, its removal action when available, and **Properties**.
 
 Phones, players and cameras over MTP or PTP take their icon from udev's `ID_MEDIA_PLAYER_ICON_NAME`. A udev rule can set it to any [Tabler icon](https://tabler.io/icons) name, such as `device-watch`.
+
+A partition or share mounted through fstab is listed only when it is mounted under your home folder, directly in `/media`, or under `/media/<user>` or `/run/media/<user>`. Add `x-gvfs-show` to its fstab options to list one mounted elsewhere, such as `/mnt/data`, or `x-gvfs-hide` to leave one out. `x-gvfs-name=Data%20Disk` sets its sidebar name.
+
+If your user folders are bind mounts from a drive mounted elsewhere, add `x-gvfs-show` to that drive's base mount to show the drive itself. On NixOS, add it to the base mount's `fileSystems."/mnt/data".options`; the bind-mounted user folders remain hidden as duplicate drive rows.
+
+```text
+UUID=1234-abcd  /mnt/data  ext4  defaults,x-gvfs-show,x-gvfs-name=Data%20Disk  0 2
+```
 
 ## Unlock an encrypted drive
 
@@ -68,4 +80,6 @@ Unlocking needs the UDisks2 system service and working D-Bus connections. System
 
 The eject button and the drive's context menu offer the right action: **Safely Remove** powers off a USB disk plugged in during the session, **Eject** ejects removable media, and **Unmount** handles anything else.
 
-Removal never forces: active operations or programs with open files prevent it, and the status bar names the blockers. [Undo](undo-redo.md) history involving that drive is discarded.
+Luciole asks for confirmation before starting removal. **Cancel**, `Escape` or the dialog's close button leaves your browsing and file operations alone. To skip this dialog, turn off **Settings → General → Confirm Drive Removal**, or set `browser.confirm_drive_removal = false` in your configuration.
+
+Removal never forces: active operations or programs with open files prevent it, and the status bar names the blockers. System policy may ask for authorization when unmounting a drive that requires elevated permissions. [Undo](undo-redo.md) history involving that drive is discarded.

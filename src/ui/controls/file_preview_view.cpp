@@ -1,7 +1,9 @@
 #include "ui/controls/file_preview_view.h"
 
 #include "browser/location_presentation.h"
+#include "browser/time_format.h"
 #include "fs/gio_ptr.h"
+#include "i18n/i18n.h"
 #include "ui/browser/preview_layout.h"
 #include "ui/builders.h"
 #include "ui/controls/button.h"
@@ -14,6 +16,7 @@
 #include "ui/style.h"
 
 #include <algorithm>
+#include <array>
 #include <format>
 
 namespace {
@@ -23,10 +26,10 @@ namespace {
 
   // One compact contents line for a selected folder; Properties keeps the detailed inspection notes.
   std::string folderContentsLine(const luciole::FolderTotalsSnapshot& totals) {
-    const char* phase = totals.phase == luciole::FolderTotalsPhase::Running ? "Calculating… · "
-        : totals.partial()                                                  ? "Partial result · "
-                                                                            : "";
-    return std::format("{}{} · {}", phase, folderTotalsSizeText(totals), folderTotalsCountsText(totals));
+    const auto line = std::format("{} · {}", folderTotalsSizeText(totals), folderTotalsCountsText(totals));
+    return totals.phase == luciole::FolderTotalsPhase::Running ? i18n::tr("preview.panel.calculating") + " · " + line
+        : totals.partial()                                     ? i18n::tr("preview.panel.partial") + " · " + line
+                                                               : line;
   }
 } // namespace
 
@@ -40,7 +43,7 @@ FilePreviewView::FilePreviewView(
   if (quick) {
     // The quick preview is a dialog: same chrome, header, and footer as the others.
     luciole::applyDialogStyle(*this);
-    addChild(luciole::dialogHeader("Preview", "eye", std::move(close), &m_heading));
+    addChild(luciole::dialogHeader(i18n::tr("preview.panel.title"), "eye", std::move(close), &m_heading));
   } else {
     // Docked, the preview is part of the flush content plane.
     setPadding(Style::spaceMd);
@@ -51,14 +54,18 @@ FilePreviewView::FilePreviewView(
             {.align = FlexAlign::Center, .gap = Style::spaceSm, .minHeight = 24.0F},
             ui::glyph({.glyph = "eye", .color = colorSpecFromRole(ColorRole::Primary)}),
             ui::label(
-                {.out = &m_heading, .text = "Preview", .fontWeight = FontWeight::SemiBold, .maxLines = 1, .flexGrow = 1}
+                {.out = &m_heading,
+                 .text = i18n::tr("preview.panel.title"),
+                 .fontWeight = FontWeight::SemiBold,
+                 .maxLines = 1,
+                 .flexGrow = 1}
             ),
             ui::button(
                 {.glyph = "x",
                  .glyphSize = Style::baseGlyphSize,
                  .controlHeight = 24.0F,
                  .variant = ButtonVariant::Ghost,
-                 .tooltip = "Close preview",
+                 .tooltip = i18n::tr("preview.panel.close"),
                  .followsCloseButtons = true,
                  .padding = Style::spaceXs,
                  .width = 24.0F,
@@ -90,6 +97,11 @@ FilePreviewView::FilePreviewView(
                    label.setMaxLines(400);
                  }})
   );
+  m_paletteConn = paletteChanged().connect([this] {
+    if (m_highlights) {
+      updateTextHighlights();
+    }
+  });
   // Full content width, styled like the Details card below so their edges line up.
   auto page = ui::column(
       {.out = &m_page,
@@ -121,7 +133,7 @@ FilePreviewView::FilePreviewView(
   Flex* card = nullptr;
   // A short preview status ("Truncated", "File changed") rides in the Details heading, taking no row of its own.
   auto detailsCard = luciole::card(
-      "Details", &card,
+      i18n::tr("common.details"), &card,
       ui::row(
           {.out = &m_statusPill,
            .align = FlexAlign::Center,
@@ -142,13 +154,13 @@ FilePreviewView::FilePreviewView(
             {.align = FlexAlign::Center, .justify = FlexJustify::End, .gap = Style::spaceSm},
             ui::button(
                 {.out = &m_openWith,
-                 .text = "Open With…",
-                 .variant = ButtonVariant::Ghost,
+                 .text = i18n::tr("preview.panel.open-with"),
+                 .variant = ButtonVariant::Default,
                  .onClick = std::move(openWith)}
             ),
             ui::button(
                 {.out = &m_open,
-                 .text = "Open",
+                 .text = i18n::tr("common.open"),
                  .variant = ButtonVariant::Primary,
                  .minWidth = 88.0F,
                  .onClick = std::move(open)}
@@ -163,7 +175,7 @@ FilePreviewView::FilePreviewView(
           {.align = FlexAlign::Center, .gap = Style::spaceSm},
           ui::button(
               {.out = &m_open,
-               .text = "Open",
+               .text = i18n::tr("common.open"),
                .controlHeight = Style::controlHeightSm,
                .variant = ButtonVariant::Default,
                .paddingH = Style::spaceSm,
@@ -172,10 +184,10 @@ FilePreviewView::FilePreviewView(
           ),
           ui::button(
               {.out = &m_openWith,
-               .text = "Open With…",
+               .text = i18n::tr("preview.panel.open-with"),
                .controlHeight = Style::controlHeightSm,
                .variant = ButtonVariant::Outline,
-               .tooltip = "Open With…",
+               .tooltip = i18n::tr("preview.panel.open-with"),
                .paddingH = Style::spaceSm,
                .flexGrow = 1.0F,
                .onClick = std::move(openWith)}
@@ -184,7 +196,8 @@ FilePreviewView::FilePreviewView(
   );
 }
 void FilePreviewView::sync(
-    const luciole::PreviewSnapshot& snapshot, float width, float height, std::string_view typeLabel
+    const luciole::PreviewSnapshot& snapshot, float width, float height, std::string_view typeLabel,
+    luciole::TimeFormat timeFormat
 ) {
   const float budget = std::max(40.0F, width - Style::spaceMd * 2 - Style::scrollbarWidth - Style::scrollbarGap);
   // Both headers hold a glyph ahead of the title.
@@ -215,12 +228,12 @@ void FilePreviewView::sync(
   // The quick preview titles itself with the file name; the docked pane names it in the body. The empty-state hint
   // reads as plain secondary text.
   if (m_quick) {
-    m_heading->setText(entry ? entry->displayName() : "Preview");
+    m_heading->setText(entry ? entry->displayName() : i18n::tr("preview.panel.title"));
   }
   const bool showName = !m_quick || !entry;
   m_name->setVisible(showName);
   m_name->setParticipatesInLayout(showName);
-  m_name->setText(entry ? entry->displayName() : "Select an item to preview");
+  m_name->setText(entry ? entry->displayName() : i18n::tr("preview.panel.empty"));
   m_name->setFontWeight(entry ? FontWeight::SemiBold : FontWeight::Normal);
   m_name->setColor(colorSpecFromRole(entry ? ColorRole::OnSurface : ColorRole::OnSurfaceVariant));
   luciole::MetadataFields metadata;
@@ -229,25 +242,23 @@ void FilePreviewView::sync(
     const auto type = !typeLabel.empty()
         ? std::string(typeLabel)
         : luciole::fileTypeDescription(entry->type, entry->symlink, entry->contentType);
-    metadata.push_back({"Type", type});
+    metadata.push_back({i18n::tr("common.type"), type});
     if (entry->size && entry->type != luciole::FileType::Directory) {
       const luciole::GString size(g_format_size_full(*entry->size, G_FORMAT_SIZE_IEC_UNITS));
-      metadata.push_back({"File Size", size.get()});
+      metadata.push_back({i18n::tr("preview.panel.file-size"), size.get()});
     }
     if (snapshot.totals.phase != luciole::FolderTotalsPhase::Idle) {
-      metadata.push_back({"Contents", folderContentsLine(snapshot.totals)});
+      metadata.push_back({i18n::tr("preview.panel.contents"), folderContentsLine(snapshot.totals)});
     }
     if (entry->modifiedSeconds && *entry->modifiedSeconds <= G_MAXINT64) {
-      const std::unique_ptr<GDateTime, decltype(&g_date_time_unref)> date(
-          g_date_time_new_from_unix_local(static_cast<gint64>(*entry->modifiedSeconds)), &g_date_time_unref
+      fileFacts.push_back(
+          {i18n::tr("common.modified"), luciole::formatExactTimestamp(entry->modifiedSeconds, timeFormat)}
       );
-      if (date) {
-        const luciole::GString formatted(g_date_time_format(date.get(), "%Y-%m-%d %H:%M"));
-        fileFacts.push_back({"Modified", formatted.get()});
-      }
     }
     fileFacts.push_back(
-        {.label = "Location", .value = luciole::locationEditText(entry->location()), .singleLine = true}
+        {.label = i18n::tr("common.location"),
+         .value = luciole::locationEditText(entry->location()),
+         .singleLine = true}
     );
     m_image->bind(luciole::iconSource(entry->icon), colorSpecFromRole(ColorRole::OnSurface));
   }
@@ -283,9 +294,51 @@ void FilePreviewView::sync(
   const bool status = entry.has_value() && !snapshot.message.empty();
   m_statusPill->setVisible(status);
   m_statusPill->setParticipatesInLayout(status);
-  m_text->setText(snapshot.text);
+  if (m_sourceText != snapshot.text || m_highlights != snapshot.highlights) {
+    m_sourceText = snapshot.text;
+    m_highlights = snapshot.highlights;
+    updateTextHighlights();
+  }
   m_open->setEnabled(entry.has_value());
-  m_openWith->setEnabled(entry && entry->type == luciole::FileType::Regular && !entry->symlink);
+  m_openWith->setEnabled(
+      entry
+      && (entry->type == luciole::FileType::Regular || entry->type == luciole::FileType::Directory)
+      && !entry->symlink
+  );
 }
+void FilePreviewView::updateTextHighlights() {
+  m_text->setUseMarkup(m_highlights != nullptr);
+  if (!m_highlights) {
+    m_text->setText(m_sourceText);
+    return;
+  }
+
+  constexpr std::array roles{
+      ColorRole::OnSurfaceVariant, ColorRole::Error,   ColorRole::Tertiary, ColorRole::Secondary,
+      ColorRole::Primary,          ColorRole::Primary, ColorRole::Tertiary, ColorRole::OnSurface,
+  };
+  std::array<std::string, roles.size()> colors;
+  std::ranges::transform(roles, colors.begin(), [](ColorRole role) { return formatRgbHex(colorForRole(role)); });
+
+  const std::string_view text = m_sourceText;
+  std::string markup;
+  const auto appendEscaped = [&markup](std::string_view part) {
+    const luciole::GString escaped(g_markup_escape_text(part.data(), static_cast<gssize>(part.size())));
+    markup += escaped.get();
+  };
+  std::size_t offset = 0;
+  for (const auto& span : *m_highlights) {
+    appendEscaped(text.substr(offset, span.begin - offset));
+    markup += "<span foreground=\"";
+    markup += colors[span.color];
+    markup += "\">";
+    appendEscaped(text.substr(span.begin, span.end - span.begin));
+    markup += "</span>";
+    offset = span.end;
+  }
+  appendEscaped(text.substr(offset));
+  m_text->setText(markup);
+}
+
 bool FilePreviewView::showsImage() const { return m_stage->visible() && m_image->visible(); }
 void FilePreviewView::clear(Renderer& renderer) { m_image->releaseFile(renderer); }

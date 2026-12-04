@@ -1,0 +1,230 @@
+name: Release (binary tarball)
+
+# Package the prebuilt binary as a versioned tarball and publish it as a GitHub release.
+# VERSION tracks upstream, so fork releases are tagged v<VERSION>-fork.N (for example
+# v1.0.0-fork.1) and never reuse upstream's own tags.
+
+on:
+  push:
+    tags: ["v*-fork.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Fork version to release, such as 1.0.0-fork.2 (required)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Package and publish tarball
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    # The container runs as root while the workspace belongs to the runner user, so
+    # bash is requested explicitly and git needs a safe.directory entry below.
+    defaults:
+      run:
+        shell: bash
+    env:
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel git meson ninja pkgconf github-cli zstd \
+            wayland wayland-protocols \
+            libglvnd freetype2 fontconfig noto-fonts \
+            cairo pango harfbuzz \
+            libxkbcommon glib2 glib-networking gvfs dbus shared-mime-info \
+            gdk-pixbuf2 glycin libheif libwebp librsvg libpng \
+            tomlplusplus acl libarchive xz curl libxml2 \
+            nlohmann-json stb \
+            python ffmpeg ffmpegthumbnailer poppler 7zip
+
+      - uses: actions/checkout@v6
+
+      - name: Mark workspace as safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Resolve version
+        id: version
+        run: |
+          set -euo pipefail
+          pkg_version="$(tr -d '[:space:]' < VERSION)"
+          if [[ ! "$pkg_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: VERSION '$pkg_version' is not of the form 1.2.3" >&2
+            exit 1
+          fi
+          # Fork releases add a -fork.N counter so they never collide with the tags
+          # upstream now publishes for the same version.
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="v${INPUT_VERSION#v}"
+          fi
+          version="${tag#v}"
+          if [[ "$version" != "${pkg_version}-fork."* ]]; then
+            echo "error: release tag must look like v${pkg_version}-fork.1 (got '$tag')" >&2
+            exit 1
+          fi
+          if [[ ! "${version#"${pkg_version}-fork."}" =~ ^[0-9]+$ ]]; then
+            echo "error: the -fork suffix must be a number (got '$version')" >&2
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "pkg_version=$pkg_version"
+            echo "tag=$tag"
+            echo "revision=${GITHUB_SHA:0:12}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Configure
+        env:
+          REVISION: ${{ steps.version.outputs.revision }}
+        run: |
+          # Same release configuration as `just configure release`, with an install
+          # prefix of /usr so the staged tree drops straight into a system root.
+          meson setup build-release \
+            --buildtype=release \
+            -Db_lto=true \
+            --prefix=/usr \
+            -Dtests=disabled \
+            -Dnative_optimizations=false \
+            -Dbuild_revision="$REVISION"
+
+      - name: Build
+        run: meson compile -C build-release luciole
+
+      - name: Stage install tree
+        run: DESTDIR="$PWD/stage" meson install --no-rebuild -C build-release
+
+      - name: Smoke test
+        env:
+          PKG_VERSION: ${{ steps.version.outputs.pkg_version }}
+          REVISION: ${{ steps.version.outputs.revision }}
+        run: |
+          # --version never opens a window, so it verifies the binary links and reports
+          # the version metadata baked into the release.
+          actual="$(stage/usr/bin/luciole --version)"
+          echo "$actual"
+          expected="luciole $PKG_VERSION ($REVISION)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "error: expected '$expected'" >&2
+            exit 1
+          fi
+
+      - name: Create tarball
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PKG_VERSION: ${{ steps.version.outputs.pkg_version }}
+          REVISION: ${{ steps.version.outputs.revision }}
+        run: |
+          set -euo pipefail
+          root="luciole-${VERSION}-x86_64-linux-gnu"
+          tarball="${root}.tar.gz"
+          mkdir -p "dist/$root"
+          cp -a stage/. "dist/$root/"
+          cat > "dist/$root/INSTALL.txt" <<EOF
+          Luciole ${PKG_VERSION} (x86_64 Linux, GNU libc)
+          Fork build ${VERSION}, from ${GITHUB_REPOSITORY} commit ${REVISION} on $(date -u +%Y-%m-%d).
+
+          This is a prebuilt binary of upstream noctalia-dev/luciole ${PKG_VERSION}.
+          VERSION follows upstream; the -fork.N suffix counts fork builds of that
+          upstream version. Upstream publishes source releases only.
+
+          Install into /usr so the desktop entry, icon, D-Bus services and portal
+          backend land in their expected paths:
+
+            sudo tar -xzf ${tarball} -C /
+
+          Or run it in place without installing:
+
+            ./usr/bin/luciole
+
+          Assets are found beside the binary, so an unpacked tree works from any
+          directory (set LUCIOLE_APP_ASSETS_DIR to point at another bundle).
+
+          Runtime libraries are not bundled. Install the Wayland, GLib/GIO, Cairo,
+          Pango, HarfBuzz, gdk-pixbuf, libarchive, libcurl, libxml2, freetype2 and
+          toml++ packages of your distribution first (see PACKAGING.md).
+
+          License: MIT, see usr/share/licenses/luciole/LICENSE
+          EOF
+          tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$tarball" "$root"
+          (cd dist && sha256sum "$tarball" > SHA256SUMS)
+          ls -lh dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PKG_VERSION: ${{ steps.version.outputs.pkg_version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          UPSTREAM_REPO: noctalia-dev/luciole
+        run: |
+          set -euo pipefail
+          # VERSION tracks upstream, so the note states which upstream version this
+          # binary packages and what the -fork.N suffix means.
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "> **Fork binary build.** \`${GITHUB_REPOSITORY}\` is a fork of"
+            echo "> [\`${UPSTREAM_REPO}\`](https://github.com/${UPSTREAM_REPO}) that packages prebuilt binaries."
+            echo "> This release is upstream \`${PKG_VERSION}\`; the \`-fork.N\` suffix counts fork"
+            echo "> builds of that upstream version. Upstream publishes source releases only."
+            echo
+            echo "Packaged from commit [\`${GITHUB_SHA:0:12}\`](https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})"
+            echo "as \`luciole-${VERSION}-x86_64-linux-gnu.tar.gz\`."
+            echo
+            echo "### Changes"
+            echo
+          } > "$notes_file"
+          if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$GITHUB_SHA" \
+            --jq .body >> "$notes_file"; then
+            echo "_The changelog could not be generated; see the commit history for this tag._" >> "$notes_file"
+          fi
+
+          # Generated notes only list merged pull requests, and this fork lands upstream
+          # work as merges, so add the plain commit list since the previous release.
+          prev_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=1" --jq '.[0].tag_name // ""' || true)"
+          if [[ -n "$prev_tag" && "$prev_tag" != "$TAG" ]]; then
+            {
+              echo
+              echo "### Commits since \`$prev_tag\`"
+              echo
+            } >> "$notes_file"
+            gh api "repos/${GITHUB_REPOSITORY}/compare/${prev_tag}...${GITHUB_SHA}" \
+              --jq '.commits[] | "- [`\(.sha[0:7])`](\(.html_url)) `\(.commit.message | split("\n")[0])`"' \
+              >> "$notes_file" || true
+          fi
+
+          args=(--title "Luciole $VERSION (fork binary)" --notes-file "$notes_file")
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            args+=(--verify-tag)
+          else
+            # Manual runs release the checked-out commit under a new tag.
+            args+=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$TAG" \
+            "dist/luciole-${VERSION}-x86_64-linux-gnu.tar.gz" \
+            dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            "${args[@]}"
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: luciole-tarball
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

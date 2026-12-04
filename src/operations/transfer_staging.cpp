@@ -1,6 +1,7 @@
 #include "operations/transfer_staging.h"
 
 #include "fs/gio_ptr.h"
+#include "i18n/i18n.h"
 #include "operations/copied_move_receipt.h"
 #include "operations/move_receipt.h"
 
@@ -32,7 +33,7 @@ namespace luciole::transfer {
       const auto limit = ::fpathconf(destination, _PC_NAME_MAX);
       if (limit > 0 && stem.size() + counter.size() + suffix.size() > static_cast<std::size_t>(limit)) {
         if (counter.size() + suffix.size() >= static_cast<std::size_t>(limit)) {
-          throwFileError(FileErrorKind::NameTooLong, "The numbered filename would be too long.");
+          throwFileError(FileErrorKind::NameTooLong, i18n::tr("transfer.staging.numbered-too-long"));
         }
         auto bytes = static_cast<std::size_t>(limit) - counter.size() - suffix.size();
         if (g_utf8_validate(stem.data(), static_cast<gssize>(stem.size()), nullptr)) {
@@ -51,7 +52,7 @@ namespace luciole::transfer {
         const auto path = *current->location.nativePath();
         const int result = current->ancestor ? ::lstat(path.c_str(), &value) : ::stat(path.c_str(), &value);
         if (result != 0 || !sameIdentity(value, current->metadata)) {
-          throwFileError(FileErrorKind::Changed, "The destination folder moved or was replaced. Start a new transfer.");
+          throwFileError(FileErrorKind::Changed, i18n::tr("transfer.staging.destination-replaced"));
         }
       }
     }
@@ -59,7 +60,7 @@ namespace luciole::transfer {
     void validateBindings(const Source& source, const Destination& destination) {
       const auto parent = openSourceParent(source);
       if (!sameIdentity(statFd(parent.get()), statFd(source.parent.get()))) {
-        throwFileError(FileErrorKind::Changed, "The source parent moved or was replaced.");
+        throwFileError(FileErrorKind::Changed, i18n::tr("transfer.staging.parent-replaced"));
       }
       validateDestination(destination);
     }
@@ -81,7 +82,7 @@ namespace luciole::transfer {
             replace.reset();
             return true;
           }
-          fail("Could not inspect destination");
+          fail("transfer.staging.inspect-failed");
         }
         if (keepBoth) {
           continue;
@@ -97,7 +98,7 @@ namespace luciole::transfer {
         switch (choice) {
         case TransferConflictChoice::Merge:
           if (!work.allowMerge || !S_ISDIR(source.metadata.st_mode) || !S_ISDIR(existing.st_mode)) {
-            throwFileError(FileErrorKind::InvalidArgument, "Only two actual folders can be merged.");
+            throwFileError(FileErrorKind::InvalidArgument, i18n::tr("transfer.merge.folders-only"));
           }
           replace = existing;
           merging = true;
@@ -154,7 +155,7 @@ namespace luciole::transfer {
           && replace
           && S_ISDIR(replace->st_mode)
           && (sameIdentity(source.metadata, *replace) || hasAncestor(source.parent.get(), *replace))) {
-        throwFileError(FileErrorKind::WouldRecurse, "Replacement would remove the transfer source.");
+        throwFileError(FileErrorKind::WouldRecurse, i18n::tr("transfer.staging.replace-removes-source"));
       }
     }
 
@@ -179,10 +180,10 @@ namespace luciole::transfer {
         return {sameFolder, true};
       }
       if (S_ISDIR(source.metadata.st_mode) && hasAncestor(destination, source.metadata)) {
-        throwFileError(FileErrorKind::WouldRecurse, "A folder cannot be placed inside itself.");
+        throwFileError(FileErrorKind::WouldRecurse, i18n::tr("transfer.staging.into-itself"));
       }
       if (!S_ISDIR(source.metadata.st_mode) && !S_ISREG(source.metadata.st_mode) && !S_ISLNK(source.metadata.st_mode)) {
-        throwFileError(FileErrorKind::Unsupported, "Special files cannot be transferred.");
+        throwFileError(FileErrorKind::Unsupported, i18n::tr("transfer.staging.special-file"));
       }
       return {sameFolder, false};
     }
@@ -204,10 +205,13 @@ namespace luciole::transfer {
           requireUnchanged(*replace, info(destination, target));
           if (renameExchange(source.parent.get(), source.name.c_str(), destination, target.c_str()) != 0) {
             if (errno != EXDEV) {
-              fail("Could not exchange moved item");
+              fail("transfer.staging.exchange-failed");
             }
             if (work.discardPreparedMove) {
               work.discardPreparedMove(proof);
+            }
+            if (work.onRenameFallback) {
+              work.onRenameFallback();
             }
             return NativeMove::Fallback; // No exchange occurred; use the verified copy/remove path instead.
           }
@@ -224,12 +228,15 @@ namespace luciole::transfer {
             result.outcome = Moved;
           } catch (const std::exception&) {
             result.error = currentFileError();
-            result.error->message += " Inspect both the destination and original source name for the exchanged items.";
+            result.error->message += " " + i18n::tr("transfer.staging.inspect-exchanged");
           }
           return NativeMove::Done;
         }
       }
       if (replace) {
+        if (work.onRenameFallback) {
+          work.onRenameFallback();
+        }
         return NativeMove::Fallback;
       }
       work.check();
@@ -253,10 +260,13 @@ namespace luciole::transfer {
         return NativeMove::Done;
       }
       if (errno == EXDEV) {
+        if (work.onRenameFallback) {
+          work.onRenameFallback();
+        }
         return NativeMove::Fallback;
       }
       if (errno != EEXIST) {
-        fail("Could not move item");
+        fail("transfer.staging.move-failed");
       }
       return NativeMove::Retry;
     }
@@ -324,7 +334,7 @@ namespace luciole::transfer {
           std::optional<Tree> tree;
           if (action == TransferAction::Link) {
             if (::symlinkat(source.location.nativePath()->c_str(), stage.fd(), "item") != 0) {
-              fail("Could not create symbolic link");
+              fail("transfer.staging.symlink-failed");
             }
           } else {
             const PacingScope pacing(work, stage, *volume);
@@ -361,7 +371,9 @@ namespace luciole::transfer {
             if (merging) {
               // The conflicting folder appeared after staging. No staged item has been published.
               if (!stage.clear()) {
-                throwFileError(FileErrorKind::Other, "Could not remove staging before merging: " + stage.name());
+                throwFileError(
+                    FileErrorKind::Other, i18n::tr("transfer.staging.remove-staging-failed", "name", stage.name())
+                );
               }
               return merge(node, destination, action, work, *replace);
             }
@@ -401,7 +413,7 @@ namespace luciole::transfer {
                 }
                 continue;
               }
-              fail("Could not place item in destination");
+              fail("transfer.staging.place-failed");
             }
             published = true;
             result.destination = binding.location.child(target);
@@ -412,7 +424,7 @@ namespace luciole::transfer {
             if (replace && !sameRenamedRevision(*replace, info(stage.fd(), "item"), true)) {
               stage.retain();
               throwFileError(
-                  FileErrorKind::Changed, "The previous destination changed and was retained in " + stage.name()
+                  FileErrorKind::Changed, i18n::tr("transfer.staging.previous-retained", "name", stage.name())
               );
             }
             result.outcome = action == TransferAction::Link ? Linked : Copied;
@@ -433,30 +445,27 @@ namespace luciole::transfer {
           result.error = FileError{
               .kind = FileErrorKind::Cancelled,
               .message =
-                  published ? "The copy completed; cancellation left source items in place." : "Transfer cancelled.",
+                  published ? i18n::tr("transfer.staging.cancel-sources-kept") : i18n::tr("transfer.staging.cancelled"),
           };
         } catch (const std::exception&) {
           result.outcome = published ? Partial : Failed;
           result.error = currentFileError();
           if (published) {
-            result.error->message =
-                "The destination was created, but transfer cleanup is incomplete: " + result.error->message;
+            result.error->message = i18n::tr("transfer.staging.cleanup-incomplete", "error", result.error->message);
           }
         }
         if (!stage.clear()) {
           result.outcome = Partial;
           appendError(
               result.error, FileErrorKind::Other,
-              " Previous or temporary items remain in " + stage.name() + " in the destination."
+              " " + i18n::tr("transfer.staging.leftovers-remain", "name", stage.name())
           );
         }
         if (published && replace) {
           work.writeback.markDirty(*volume, node.result);
         }
         if (work.metadataIncomplete && published) {
-          appendError(
-              result.error, FileErrorKind::Unsupported, " The destination does not support some extended attributes."
-          );
+          appendError(result.error, FileErrorKind::Unsupported, " " + i18n::tr("transfer.staging.xattrs-unsupported"));
         }
         if (deferred) {
           // Partial until flushMoves() removes the source; it then applies the outcome recorded here.
@@ -465,7 +474,7 @@ namespace luciole::transfer {
         }
       } catch (const TransferCancelled&) {
         result.outcome = Cancelled;
-        result.error = FileError{.kind = FileErrorKind::Cancelled, .message = "Transfer cancelled."};
+        result.error = FileError{.kind = FileErrorKind::Cancelled, .message = i18n::tr("transfer.staging.cancelled")};
       } catch (const std::exception&) {
         if (result.destination) {
           result.outcome = Partial;
@@ -486,8 +495,8 @@ namespace luciole::transfer {
         cancelled += value == Cancelled ? 1 : 0;
       }
       std::string summary() const {
-        return std::format(
-            "Merge: {} completed, {} failed/partial, {} skipped, {} cancelled.", done, failed, skipped, cancelled
+        return i18n::tr(
+            "transfer.merge.summary", "done", done, "failed", failed, "skipped", skipped, "cancelled", cancelled
         );
       }
     };
@@ -509,14 +518,14 @@ namespace luciole::transfer {
         auto input = directory(source.parent.get(), source.name);
         if (!sameIdentity(statFd(input.get()), source.metadata)
             || !sameIdentity(info(source.parent.get(), source.name), source.metadata)) {
-          throwFileError(FileErrorKind::Changed, "The source folder changed.");
+          throwFileError(FileErrorKind::Changed, i18n::tr("transfer.staging.source-changed"));
         }
         auto output = directory(destination, source.name);
         if (!sameIdentity(existing, statFd(output.get()))) {
-          throwFileError(FileErrorKind::Changed, "The destination folder changed.");
+          throwFileError(FileErrorKind::Changed, i18n::tr("transfer.staging.destination-changed"));
         }
         if (hasAncestor(output.get(), source.metadata) || hasAncestor(input.get(), existing)) {
-          throwFileError(FileErrorKind::WouldRecurse, "Related or identical folders cannot be merged.");
+          throwFileError(FileErrorKind::WouldRecurse, i18n::tr("transfer.merge.related-folders"));
         }
         if (!node.merging) {
           if (work.operationHistory) {
@@ -529,10 +538,7 @@ namespace luciole::transfer {
           requireUnchanged(existing, info(destination, source.name));
           auto names = children(input.get(), 16384 - work.mergedItems);
           if (node.depth >= 256 || names.size() > 16384 - work.mergedItems) {
-            throwFileError(
-                FileErrorKind::Unsupported,
-                "The merge exceeds 16384 items or 256 folder levels. Select smaller folders."
-            );
+            throwFileError(FileErrorKind::Unsupported, i18n::tr("transfer.merge.limit"));
           }
           work.mergedItems += names.size();
           std::ranges::sort(names);
@@ -551,7 +557,10 @@ namespace luciole::transfer {
                 std::make_shared<Node>(
                     std::move(child), target,
                     TransferResult{
-                        location, Cancelled, FileError{.kind = FileErrorKind::Cancelled, .message = "Not attempted."}
+                        location, Cancelled,
+                        FileError{
+                            .kind = FileErrorKind::Cancelled, .message = i18n::tr("transfer.staging.not-attempted")
+                        }
                     },
                     node.depth + 1
                 )
@@ -568,7 +577,7 @@ namespace luciole::transfer {
           validateBindings(source, *node.destination);
           validateDestination(*node.mergeTarget);
           if (!sameIdentity(source.metadata, info(source.parent.get(), source.name))) {
-            throwFileError(FileErrorKind::Changed, "The source folder moved or was replaced.");
+            throwFileError(FileErrorKind::Changed, i18n::tr("transfer.staging.source-replaced"));
           }
           execute(*child, action, work, false);
         }
@@ -584,18 +593,16 @@ namespace luciole::transfer {
           validateBindings(source, *node.destination);
           validateDestination(*node.mergeTarget);
           if (!sameIdentity(source.metadata, info(source.parent.get(), source.name))) {
-            throwFileError(FileErrorKind::Changed, "The source folder moved or was replaced.");
+            throwFileError(FileErrorKind::Changed, i18n::tr("transfer.staging.source-replaced"));
           }
           if (action == TransferAction::Move) {
             work.check();
             if (!children(input.get()).empty()) {
-              throwFileError(
-                  FileErrorKind::Changed, "New source entries remain; they were not included in this merge."
-              );
+              throwFileError(FileErrorKind::Changed, i18n::tr("transfer.merge.new-entries"));
             }
             if ((!work.recordMerge || !work.recordMerge(source, *result.destination, output.get()))
                 && ::unlinkat(source.parent.get(), source.name.c_str(), AT_REMOVEDIR) != 0) {
-              fail("Could not remove empty merged source folder");
+              fail("transfer.staging.remove-merged-failed");
             }
             if (work.operationHistory) {
               work.operationHistory->removedMerge(source.location);
@@ -609,9 +616,7 @@ namespace luciole::transfer {
           return result;
         }
       } catch (const TransferCancelled&) {
-        result.error = FileError{
-            .kind = FileErrorKind::Cancelled, .message = "Merge cancelled. Completed child transfers remain applied."
-        };
+        result.error = FileError{.kind = FileErrorKind::Cancelled, .message = i18n::tr("transfer.merge.cancelled")};
       } catch (const std::exception&) {
         result.error = currentFileError();
         // Only an empty source-folder cleanup can be retried here. Publication or
@@ -630,6 +635,7 @@ namespace luciole::transfer {
                                                           : Skipped;
       result.retryable = result.retryable || (!node.merging && result.outcome == Failed);
       if (!result.error) {
+        node.mergeSummary = true;
         result.error = FileError{
             .kind = FileErrorKind::Other,
             .message = counts.summary(),
@@ -651,7 +657,7 @@ namespace luciole::transfer {
     const GString id(g_uuid_string_random());
     m_name = ".luciole-transfer-" + std::string(id.get());
     if (::mkdirat(parent, m_name.c_str(), 0700) != 0) {
-      fail("Could not prepare destination");
+      fail("transfer.staging.prepare-failed");
     }
     try {
       m_fd = directory(parent, m_name);
@@ -739,7 +745,7 @@ namespace luciole::transfer {
   Fd openSourceParent(const Source& source) {
     auto fd = opened(::open(source.parentPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!sameIdentity(source.parentMetadata, statFd(fd.get()))) {
-      throwFileError(FileErrorKind::Changed, "The source folder changed.");
+      throwFileError(FileErrorKind::Changed, i18n::tr("transfer.staging.source-changed"));
     }
     return fd;
   }
@@ -768,13 +774,14 @@ namespace luciole::transfer {
       if (result.outcome == TransferOutcome::Copied || result.outcome == TransferOutcome::Moved) {
         node.result.outcome = result.outcome = TransferOutcome::Partial;
         node.result.error = result.error = partialChild.error;
+        node.mergeSummary = false;
         node.result.retryable = result.retryable = false;
       } else if (result.outcome == TransferOutcome::Partial) {
         node.result.retryable = result.retryable = false;
         if (partialChild.error) {
           if (!node.result.error) {
             node.result.error = partialChild.error;
-          } else if (node.result.error->message.starts_with("Merge: ")) {
+          } else if (node.mergeSummary) {
             MergeCounts counts;
             for (const auto& committed : result.children) {
               counts.add(committed.outcome);
@@ -818,8 +825,9 @@ namespace luciole::transfer {
       auto destination =
           opened(::open(node.destination->location.nativePath()->c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
       if (!sameIdentity(statFd(destination.get()), node.destination->metadata)) {
-        throwFileError(FileErrorKind::Changed, "The destination folder changed. Start a new transfer.");
+        throwFileError(FileErrorKind::Changed, i18n::tr("transfer.staging.destination-changed-retry"));
       }
+      node.mergeSummary = false;
       if (node.merging) {
         const auto existing = info(destination.get(), node.source.name);
         // The child destination retains the original merge target's identity.
@@ -840,15 +848,14 @@ namespace luciole::transfer {
       });
       node.result = {
           node.source.location, effects ? TransferOutcome::Partial : TransferOutcome::Cancelled,
-          FileError{
-              .kind = FileErrorKind::Cancelled,
-              .message = "Transfer cancelled. Completed child transfers remain applied."
-          }
+          FileError{.kind = FileErrorKind::Cancelled, .message = i18n::tr("transfer.staging.cancelled-partial")}
       };
+      node.mergeSummary = false;
     } catch (const std::exception&) {
       node.result = {
           node.source.location, node.merging ? TransferOutcome::Partial : TransferOutcome::Failed, currentFileError()
       };
+      node.mergeSummary = false;
     }
     node.source.parent = Fd{};
     node.attempted = true;
@@ -896,15 +903,11 @@ namespace luciole::transfer {
         }
         result.outcome = move.outcome;
       } catch (const TransferCancelled&) {
-        result.error = FileError{
-            .kind = FileErrorKind::Cancelled, .message = "The copy completed; cancellation left source items in place."
-        };
+        result.error =
+            FileError{.kind = FileErrorKind::Cancelled, .message = i18n::tr("transfer.staging.cancel-sources-kept")};
       } catch (const std::exception&) {
         const auto error = currentFileError();
-        appendError(
-            result.error, error.kind,
-            "The destination was created, but transfer cleanup is incomplete: " + error.message
-        );
+        appendError(result.error, error.kind, i18n::tr("transfer.staging.cleanup-incomplete", "error", error.message));
       }
     }
   }

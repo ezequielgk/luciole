@@ -29,9 +29,13 @@ The package metadata in [nix/package.nix](nix/package.nix) uses:
 
 Linux with a Wayland compositor and EGL/OpenGL ES support is required. Neither the Noctalia shell nor Umbriel is a runtime dependency. Luciole uses a static internal copy of Noctalia's UI library, without a Qt or GTK widget dependency.
 
-The flake declares `x86_64-linux` and `aarch64-linux`. Builds and runtime checks are verified on x86_64; ARM outputs have only been evaluated. Other architectures and musl are not verified.
+The flake declares `x86_64-linux` and `aarch64-linux`. Builds and runtime checks are verified on x86_64; ARM outputs have only been evaluated. CI additionally builds with Alpine edge's native musl toolchain on x86_64, runs the folder-total and disk-usage suites, and checks `--help` and `--version` without a compositor. This does not cover a graphical Alpine session or other musl distributions and architectures.
 
-Build tools: Meson 1.1+, Ninja, pkg-config, wayland-scanner, a C compiler and a C++23 compiler/standard library. Required library facilities include `std::print`, `std::expected` and `std::move_only_function`. GCC/libstdc++ 16.2 is verified; an older compiler minimum and Clang/libc++ compatibility have not been established. Meson supplies the experimental-library flags when it detects libc++.
+Build tools: Meson 1.1+, Ninja, pkg-config, wayland-scanner, a C compiler and a C++23 compiler/standard library. Required library facilities include `std::print`, `std::expected` and `std::move_only_function`. GNU builds are verified with GCC/libstdc++ 16.2 on glibc and 15.2 on Alpine/musl; an older compiler minimum and Clang/libc++ compatibility have not been established. Meson supplies the experimental-library flags when it detects libc++.
+
+The Alpine CI job uses `alpine:edge` for the required current Wayland protocol definitions and C++23 toolchain. Checkout and cache actions run on the Ubuntu host, and Docker runs the native musl build. Its dependency list is maintained in [CI](.github/workflows/ci.yml); the full test suite and lint continue running in the Arch job.
+
+Alpine's `stb` package installs `stb_image_resize2.h` directly in `/usr/include`. The CI container exposes that packaged header as `/usr/local/include/stb/stb_image_resize2.h` to match the shared library's include path. It does not download or bundle another copy of stb.
 
 ## Build
 
@@ -109,6 +113,8 @@ In addition to linked-library runtime packages, ship or recommend the following 
 | `ffmpeg`, `ffprobe` | Media thumbnails and metadata. |
 | `ffmpegthumbnailer` | Recommended for shared video-thumbnail filmstrips; executable/runtime closure only, no development headers. |
 | `pdftoppm`, `pdfinfo` | PDF support, usually from Poppler utilities. |
+| `bat` | Optional syntax highlighting in text previews. |
+| `bwrap` (Bubblewrap) | Optional sandbox for installed XDG `.thumbnailer` helpers. Requires working namespace isolation. |
 | `7zz`, `7z` or `7za` | Encrypted 7z input; searched in that order. `LUCIOLE_7Z` can select an absolute executable path. |
 | `xdg-terminal-exec` | Recommended for automatic terminal selection; configured commands and supported terminals can also be used directly. |
 
@@ -139,6 +145,7 @@ With relative `datadir=share`, Meson installs:
 <prefix>/share/luciole/assets/fonts/noctalia-tabler.ttf
 <prefix>/share/luciole/assets/fonts/tabler.json
 <prefix>/share/luciole/assets/fonts/tabler-icons-license.txt
+<prefix>/share/luciole/assets/translations/*.json
 <prefix>/share/dbus-1/services/dev.noctalia.luciole.FileManager1.service
 <prefix>/share/dbus-1/services/org.freedesktop.impl.portal.desktop.luciole.service
 <prefix>/share/xdg-desktop-portal/portals/luciole.portal
@@ -155,13 +162,11 @@ Ship the fonts directory and its license together. No AppStream/metainfo file, m
 
 ### Asset lookup and staging
 
-The configured `<prefix>/<datadir>/luciole/assets` path is compiled into the binary. `LUCIOLE_ASSETS_DIR` overrides it; an invalid override is an error. `DESTDIR` does not change compiled paths.
+Luciole looks for its assets (translations and fonts) in this order:
 
-For a source-tree smoke test:
-
-```sh
-LUCIOLE_ASSETS_DIR="$PWD/lib/assets" ./build-package/luciole
-```
+1. `LUCIOLE_APP_ASSETS_DIR` for the translations and `LUCIOLE_LIBRARY_ASSETS_DIR` for the fonts. An invalid override logs a warning and the search continues.
+2. `assets/` beside the resolved executable, then in its parent directory. A source-tree build such as `./build-package/luciole` therefore uses the checkout's `assets/` and `lib/assets/` unaided.
+3. `<prefix>/<datadir>/luciole/assets`, compiled into the binary. `DESTDIR` does not change it.
 
 A staged-install smoke test must point to its staged assets. Remove development overrides from installed launchers and verify that the final installation resolves its assets unaided.
 

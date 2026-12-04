@@ -1,10 +1,11 @@
 #include "ui/controls/archive_view.h"
 
-#include "browser/entry_details.h"
+#include "browser/time_format.h"
 #include "config/keybinds.h"
 #include "core/deferred_call.h"
 #include "core/input/key_modifiers.h"
 #include "fs/gio_ptr.h"
+#include "i18n/i18n.h"
 #include "ui/browser/file_error_text.h"
 #include "ui/browser/file_icon.h"
 #include "ui/builders.h"
@@ -58,17 +59,22 @@ namespace {
       }
       setHitTestVisible(false);
     }
-    void bind(const luciole::ArchiveEntry& entry, bool selected, bool hovered) {
+    void bind(
+        const luciole::ArchiveEntry& entry, bool selected, bool hovered, luciole::DateFormat dateFormat,
+        luciole::TimeFormat timeFormat
+    ) {
       m_name->setText(entry.displayName);
       m_name->setColor(colorSpecFromRole(ColorRole::OnSurface));
       m_icon->bind(entry.icon, colorSpecFromRole(ColorRole::OnSurface));
       std::string size;
       if (entry.kind == luciole::ArchiveEntryKind::File) {
-        size = entry.size ? sizeText(*entry.size) : "Unknown";
+        size = entry.size ? sizeText(*entry.size) : i18n::tr("common.unknown");
       }
       m_type->setText(entry.type);
       m_size->setText(size);
-      m_modified->setText(entry.modifiedSeconds ? luciole::metadataTime(entry.modifiedSeconds) : "");
+      m_modified->setText(
+          entry.modifiedSeconds ? luciole::formatFileTimestamp(entry.modifiedSeconds, dateFormat, timeFormat) : ""
+      );
       setFill(
           selected      ? colorSpecFromRole(ColorRole::PrimaryContainer)
               : hovered ? colorSpecFromRole(ColorRole::SurfaceContainerHigh)
@@ -91,7 +97,9 @@ public:
   std::unique_ptr<Node> createTile() override { return std::make_unique<ArchiveRow>(m_icons); }
   void bindTile(Node& tile, std::size_t index, bool, bool hovered) override {
     const auto& entry = m_owner.m_catalog->entries[m_owner.m_rows[index]];
-    static_cast<ArchiveRow&>(tile).bind(entry, m_owner.m_selection.contains(entry.path), hovered);
+    static_cast<ArchiveRow&>(tile).bind(
+        entry, m_owner.m_selection.contains(entry.path), hovered, m_owner.m_dateFormat, m_owner.m_timeFormat
+    );
   }
   bool onPointerPress(std::size_t index, float, float, float, float) override {
     m_pressed = index;
@@ -156,7 +164,7 @@ ArchiveView::ArchiveView(
               {.align = FlexAlign::Stretch, .gap = Style::spaceXs, .flexGrow = 1},
               ui::label(
                   {.out = &m_title,
-                   .text = "Archive",
+                   .text = i18n::tr("archive.view.title"),
                    .fontSize = Style::fontSizeHeader,
                    .fontWeight = FontWeight::SemiBold,
                    .maxLines = 1,
@@ -176,7 +184,7 @@ ArchiveView::ArchiveView(
                .glyphSize = Style::baseGlyphSize,
                .controlHeight = 24.0F,
                .variant = ButtonVariant::Ghost,
-               .tooltip = "Reload archive",
+               .tooltip = i18n::tr("archive.view.reload"),
                .padding = Style::spaceXs,
                .width = 24.0F,
                .onClick = std::move(reload)}
@@ -186,7 +194,7 @@ ArchiveView::ArchiveView(
                .glyphSize = Style::baseGlyphSize,
                .controlHeight = 24.0F,
                .variant = ButtonVariant::Ghost,
-               .tooltip = "Close archive",
+               .tooltip = i18n::tr("archive.view.close"),
                .followsCloseButtons = true,
                .padding = Style::spaceXs,
                .width = 24.0F,
@@ -201,7 +209,7 @@ ArchiveView::ArchiveView(
               {.out = &m_up,
                .glyph = "arrow-up",
                .variant = ButtonVariant::Ghost,
-               .tooltip = "Parent archive folder",
+               .tooltip = i18n::tr("archive.view.parent-folder"),
                .onClick = [this] { up(); }}
           ),
           ui::row(
@@ -217,19 +225,19 @@ ArchiveView::ArchiveView(
           ),
           ui::button(
               {.out = &m_extractTo,
-               .text = "Extract…",
+               .text = i18n::tr("archive.view.extract"),
                .glyph = "file-export",
                .variant = ButtonVariant::Primary,
-               .tooltip = "Choose where to extract",
+               .tooltip = i18n::tr("archive.view.extract-tooltip"),
                .onClick = [this] { m_extract(selected()); }}
           ),
           ui::button(
               {.out = &m_extractHereButton,
-               .text = "Extract Here",
-               .tooltip = "Extract into a folder beside the archive",
+               .text = i18n::tr("archive.view.extract-here"),
+               .tooltip = i18n::tr("archive.view.extract-here-tooltip"),
                .onClick = [this] { m_extractHere(selected()); }}
           ),
-          ui::button({.out = &m_openButton, .text = "Open", .onClick = [this] {
+          ui::button({.out = &m_openButton, .text = i18n::tr("common.open"), .onClick = [this] {
                         if (m_selection.size() == 1 && m_catalog) {
                           const auto found = std::ranges::find_if(m_rows, [this](auto index) {
                             return m_catalog->entries[index].path == *m_selection.begin();
@@ -243,10 +251,14 @@ ArchiveView::ArchiveView(
   );
   auto header = ui::row({.align = FlexAlign::Center, .gap = kRowGap, .paddingH = kRowPadding});
   constexpr std::array<std::pair<const char*, float>, 4> columns{
-      {{"Name", 0.0F}, {"Type", kTypeWidth}, {"Size", kSizeWidth}, {"Modified", kModifiedWidth}}
+      {{"common.name", 0.0F},
+       {"common.type", kTypeWidth},
+       {"common.size", kSizeWidth},
+       {"common.modified", kModifiedWidth}}
   };
   for (std::size_t i = 0; i < columns.size(); ++i) {
-    const auto [text, width] = columns[i];
+    const auto [key, width] = columns[i];
+    const auto text = i18n::tr(key);
     const auto column = static_cast<SortColumn>(i);
     const auto fixed = width > 0 ? std::optional(width) : std::nullopt;
     header->addChild(
@@ -257,7 +269,7 @@ ArchiveView::ArchiveView(
              .controlHeight = Style::controlHeightSm,
              .contentAlign = ButtonContentAlign::Start,
              .variant = ButtonVariant::Ghost,
-             .tooltip = std::format("Sort by {}; click again to reverse", text),
+             .tooltip = i18n::tr("archive.view.sort-tooltip", "column", text),
              .minWidth = fixed,
              .maxWidth = fixed,
              .paddingH = Style::spaceSm,
@@ -303,7 +315,7 @@ ArchiveView::ArchiveView(
                .configure = [](Label& text) { text.setUseMarkup(false); }}
           ),
           ui::label(
-              {.text = "Decompresses to this single file. Its size is known only after extraction.",
+              {.text = i18n::tr("archive.view.single-file-hint"),
                .fontSize = Style::fontSizeCaption,
                .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
                .maxLines = 2,
@@ -316,12 +328,12 @@ ArchiveView::ArchiveView(
           {.align = FlexAlign::Center, .gap = Style::spaceSm, .padding = Style::spaceMd},
           ui::label(
               {.out = &m_status,
-               .text = "Reading archive…",
+               .text = i18n::tr("archive.progress.reading"),
                .maxLines = 2,
                .flexGrow = 1,
                .configure = [](Label& text) { text.setUseMarkup(false); }}
           ),
-          ui::button({.out = &m_cancel, .text = "Cancel", .onClick = std::move(cancel)})
+          ui::button({.out = &m_cancel, .text = i18n::tr("common.cancel"), .onClick = std::move(cancel)})
       )
   );
   m_grid->focusArea()->setRetainsFocusOnPointerRelease(true);
@@ -330,8 +342,12 @@ ArchiveView::ArchiveView(
 ArchiveView::~ArchiveView() { m_grid->setAdapter(nullptr); }
 void ArchiveView::sync(
     std::shared_ptr<const luciole::ArchiveCatalog> catalog, luciole::ArchivePhase phase, std::size_t items,
-    std::uint64_t bytes, const std::optional<luciole::FileError>& error, const std::vector<std::string>& archives
+    std::uint64_t bytes, const std::optional<luciole::FileError>& error, const std::vector<std::string>& archives,
+    luciole::DateFormat dateFormat, luciole::TimeFormat timeFormat
 ) {
+  const bool formatChanged = m_dateFormat != dateFormat || m_timeFormat != timeFormat;
+  m_dateFormat = dateFormat;
+  m_timeFormat = timeFormat;
   const bool switched = m_archives != archives;
   if (switched) {
     m_archives = archives;
@@ -364,11 +380,13 @@ void ArchiveView::sync(
   } else if (switched) {
     rebuild();
     syncInfo();
+  } else if (formatChanged) {
+    m_grid->notifyDataChanged();
   }
   const luciole::GString size(g_format_size_full(bytes, G_FORMAT_SIZE_IEC_UNITS));
   m_status->setText(
       error        ? luciole::fileErrorText(*error)
-          : m_busy ? std::format("Processing {} entries · {}", items, size.get())
+          : m_busy ? i18n::trp("archive.progress.processing", items, "size", size.get())
                    : statusText()
   );
   m_status->setColor(colorSpecFromRole(error ? ColorRole::Error : ColorRole::OnSurfaceVariant));
@@ -376,6 +394,11 @@ void ArchiveView::sync(
   m_cancel->setVisible(m_busy);
   m_reload->setEnabled(!m_busy);
   selectionChanged();
+}
+void ArchiveView::refreshFormatting(luciole::DateFormat dateFormat, luciole::TimeFormat timeFormat) {
+  m_dateFormat = dateFormat;
+  m_timeFormat = timeFormat;
+  m_grid->notifyDataChanged();
 }
 void ArchiveView::rebuild() {
   m_grid->cancelPointerGesture();
@@ -436,9 +459,7 @@ void ArchiveView::sortBy(SortColumn column, bool descending) {
   }
   rebuild();
 }
-std::string ArchiveView::statusText() const {
-  return std::format("{} item{}", m_rows.size(), m_rows.size() == 1 ? "" : "s");
-}
+std::string ArchiveView::statusText() const { return i18n::trp("archive.count.items", m_rows.size()); }
 void ArchiveView::openFolder(const std::string& path) {
   m_parent = path;
   m_selection.clear();
@@ -474,8 +495,8 @@ void ArchiveView::rebuildCrumbs() {
     m_crumbs->addChild(ui::label({.text = "/", .color = colorSpecFromRole(ColorRole::OnSurfaceVariant)}));
   }
   const auto name = !m_archives.empty() ? m_archives.back()
-      : m_catalog                       ? m_catalog->source.displayName().value_or("Archive")
-                                        : "Archive";
+      : m_catalog                       ? m_catalog->source.displayName().value_or(i18n::tr("archive.view.title"))
+                                        : i18n::tr("archive.view.title");
   std::vector<std::pair<std::string, std::string>> crumbs{{name, std::string()}};
   for (std::size_t start = 0; start < m_parent.size();) {
     const auto slash = std::min(m_parent.find('/', start), m_parent.size());
@@ -523,7 +544,7 @@ void ArchiveView::syncInfo() {
     rebuildCrumbs();
     return;
   }
-  m_title->setText(m_catalog->source.displayName().value_or("Archive"));
+  m_title->setText(m_catalog->source.displayName().value_or(i18n::tr("archive.view.title")));
   std::vector<std::string> parts;
   if (single) {
     const auto& entry = m_catalog->entries.front();
@@ -531,7 +552,7 @@ void ArchiveView::syncInfo() {
     m_cardName->setText(entry.displayName);
     m_selection = {entry.path};
     m_focus = 0;
-    parts.push_back(std::format("{} compressed file", m_catalog->compression));
+    parts.push_back(i18n::tr("archive.view.compressed-file", "format", m_catalog->compression));
   } else {
     parts.push_back(
         m_catalog->compression.empty() ? m_catalog->format
@@ -545,16 +566,16 @@ void ArchiveView::syncInfo() {
     const auto folders =
         std::ranges::count(m_catalog->entries, luciole::ArchiveEntryKind::Directory, &luciole::ArchiveEntry::kind);
     const auto files = static_cast<std::ptrdiff_t>(m_catalog->entries.size()) - folders;
-    parts.push_back(std::format("{} file{}", files, files == 1 ? "" : "s"));
+    parts.push_back(i18n::trp("archive.count.files", files));
     if (folders > 0) {
-      parts.push_back(std::format("{} folder{}", folders, folders == 1 ? "" : "s"));
+      parts.push_back(i18n::trp("archive.count.folders", folders));
     }
-    parts.push_back(std::format("{} unpacked", sizeText(m_catalog->expandedBytes)));
+    parts.push_back(i18n::tr("archive.view.unpacked-size", "size", sizeText(m_catalog->expandedBytes)));
   }
   if (m_catalog->encrypted) {
-    parts.emplace_back("Encrypted");
+    parts.push_back(i18n::tr("archive.view.encrypted"));
   }
-  parts.emplace_back("Read only");
+  parts.push_back(i18n::tr("archive.view.read-only"));
   std::string info;
   for (const auto& part : parts) {
     info += info.empty() ? part : " · " + part;
@@ -571,8 +592,8 @@ std::vector<std::string> ArchiveView::selected() const {
 }
 void ArchiveView::selectionChanged() {
   const bool whole = m_selection.empty() || (m_catalog && m_catalog->single);
-  m_extractTo->setText(whole ? "Extract…" : "Extract Selected…");
-  m_extractHereButton->setText(whole ? "Extract Here" : "Extract Selected Here");
+  m_extractTo->setText(i18n::tr(whole ? "archive.view.extract" : "archive.view.extract-selected"));
+  m_extractHereButton->setText(i18n::tr(whole ? "archive.view.extract-here" : "archive.view.extract-selected-here"));
   m_extractTo->setEnabled(m_catalog && !m_busy);
   m_extractHereButton->setEnabled(m_catalog && !m_busy);
   bool canOpen = false;

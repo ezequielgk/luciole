@@ -1,6 +1,6 @@
 #include "fs/gio_interop.h"
 
-#include <format>
+#include "i18n/i18n.h"
 
 luciole::FileError luciole::fileError(const GError& error) {
   using Kind = FileErrorKind;
@@ -72,22 +72,14 @@ luciole::FileError luciole::directoryOpenError(const Location& location, FileErr
   if (!scheme) {
     return error;
   }
-  const auto* schemes = g_vfs_get_supported_uri_schemes(g_vfs_get_default());
-  for (const auto* current = schemes; current && *current; ++current) {
-    if (g_ascii_strcasecmp(*current, scheme.get()) == 0) {
-      return error;
-    }
-  }
-  if (location.isAdmin()) {
-    error.message = "Administrator access is unavailable. Install or enable the GVfs admin backend, Polkit and "
-                    "a desktop authentication agent, then restart Luciole.";
+  if (uriSchemeSupported(scheme.get())) {
     return error;
   }
-  error.message = std::format(
-      "Desktop support for {}:// is unavailable. Install or enable its GIO/GVfs backend and session services, then "
-      "restart Luciole.",
-      scheme.get()
-  );
+  if (location.isAdmin()) {
+    error.message = i18n::tr("location.backend.admin-unavailable");
+    return error;
+  }
+  error.message = i18n::tr("location.backend.scheme-unavailable", "scheme", scheme.get());
   return error;
 }
 

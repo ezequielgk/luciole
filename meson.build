@@ -76,7 +76,6 @@ build_config = configuration_data()
 build_config.set_quoted('LUCIOLE_VERSION', meson.project_version())
 build_config.set_quoted('LUCIOLE_BUILD_TYPE', get_option('buildtype'))
 build_config.set_quoted('LUCIOLE_COMPILER', cpp.get_id() + ' ' + cpp.version())
-build_config.set_quoted('LUCIOLE_INSTALL_ASSETSDIR', get_option('prefix') / get_option('datadir') / 'luciole/assets')
 build_info = configure_file(
   input: 'src/app/build_info.h.in',
   output: 'luciole_build_info.h',
@@ -117,9 +116,9 @@ app_icon = configure_file(
 src_inc = include_directories('src')
 
 # One static library per module. A module's dependencies list only the modules
-# its sources include, following the layering in CONTRIBUTING.md. Modules that
-# must not see lib/ (fs, model, config, browser, operations) never depend on
-# noctalia_ui_dep, so including a lib/ header from them fails to compile.
+# its sources include, following the layering in CONTRIBUTING.md. model never
+# depends on noctalia_ui_dep, so including a lib/ header there fails to compile;
+# fs, config, browser and operations depend on it only for i18n/i18n.h.
 model_dep = declare_dependency(include_directories: src_inc)
 
 event_loop_lib = static_library('luciole-event-loop',
@@ -144,6 +143,8 @@ fs_lib = static_library('luciole-fs',
     'src/fs/directory_session.cpp',
     'src/fs/directory_watch.cpp',
     'src/fs/drive_monitor.cpp',
+    'src/fs/disk_usage.cpp',
+    'src/fs/disk_usage_walk.cpp',
     'src/fs/entry_access.cpp',
     'src/fs/file_error.cpp',
     'src/fs/file_icon_source.cpp',
@@ -153,6 +154,7 @@ fs_lib = static_library('luciole-fs',
     'src/fs/filename.cpp',
     'src/fs/folder_icon.cpp',
     'src/fs/folder_totals.cpp',
+    'src/fs/folder_item_count.cpp',
     'src/fs/folder_totals_walk.cpp',
     'src/fs/gio_interop.cpp',
     'src/fs/heap_trim.cpp',
@@ -170,16 +172,21 @@ fs_lib = static_library('luciole-fs',
     'src/fs/ws_discovery_metadata.cpp',
     'src/fs/ws_discovery_protocol.cpp',
     'src/fs/transfer_location.cpp',
+    'src/fs/parallel_tree_walk.cpp',
     'src/fs/posix_fd.cpp',
+    'src/fs/storage_kind.cpp',
     'src/fs/recursive_search.cpp',
+    'src/fs/recent_files.cpp',
     'src/fs/trash_info.cpp',
     'src/fs/trash_availability.cpp',
     'src/fs/xdg_dirs.cpp',
   ),
   include_directories: src_inc,
-  dependencies: [gio, gio_unix, libarchive, liblzma, curl, xml],
+  dependencies: [gio, gio_unix, libarchive, liblzma, curl, xml, noctalia_ui_dep],
 )
-fs_dep = declare_dependency(link_with: fs_lib, include_directories: src_inc, dependencies: [gio, gio_unix, libarchive, liblzma, curl, xml])
+fs_dep = declare_dependency(link_with: fs_lib, include_directories: src_inc,
+  dependencies: [gio, gio_unix, libarchive, liblzma, curl, xml, noctalia_ui_dep],
+)
 
 config_lib = static_library('luciole-config',
   files(
@@ -193,10 +200,10 @@ config_lib = static_library('luciole-config',
     'src/config/view_preference_writer.cpp',
   ),
   include_directories: src_inc,
-  dependencies: [model_dep, fs_dep, tomlplusplus, xkbcommon],
+  dependencies: [model_dep, fs_dep, tomlplusplus, xkbcommon, noctalia_ui_dep],
 )
 config_dep = declare_dependency(link_with: config_lib, include_directories: src_inc,
-  dependencies: [model_dep, fs_dep, xkbcommon],
+  dependencies: [model_dep, fs_dep, xkbcommon, noctalia_ui_dep],
 )
 
 browser_lib = static_library('luciole-browser',
@@ -206,6 +213,7 @@ browser_lib = static_library('luciole-browser',
     'src/browser/browser_mount.cpp',
     'src/browser/chooser_policy.cpp',
     'src/browser/directory_model.cpp',
+    'src/browser/file_groups.cpp',
     'src/browser/directory_tree.cpp',
     'src/browser/entry_details.cpp',
     'src/browser/folder_views.cpp',
@@ -217,12 +225,13 @@ browser_lib = static_library('luciole-browser',
     'src/browser/places.cpp',
     'src/browser/selection_tools.cpp',
     'src/browser/tab_workspace.cpp',
+    'src/browser/time_format.cpp',
   ),
   include_directories: src_inc,
-  dependencies: [model_dep, fs_dep, config_dep],
+  dependencies: [model_dep, fs_dep, config_dep, noctalia_ui_dep],
 )
 browser_dep = declare_dependency(link_with: browser_lib, include_directories: src_inc,
-  dependencies: [model_dep, fs_dep, config_dep],
+  dependencies: [model_dep, fs_dep, config_dep, noctalia_ui_dep],
 )
 
 libacl = dependency('libacl')
@@ -261,6 +270,7 @@ operations_lib = static_library('luciole-operations',
     'src/operations/restore_service.cpp',
     'src/operations/template_catalog.cpp',
     'src/operations/transfer_copy.cpp',
+    'src/operations/transfer_estimate.cpp',
     'src/operations/transfer_pacing.cpp',
     'src/operations/transfer_service.cpp',
     'src/operations/operation_history.cpp',
@@ -271,13 +281,14 @@ operations_lib = static_library('luciole-operations',
     'src/operations/transfer_staging.cpp',
     'src/operations/transfer_writeback.cpp',
     'src/operations/trash_item.cpp',
+    'src/operations/trash_receipt.cpp',
     'src/operations/trash_service.cpp',
   ),
   include_directories: src_inc,
-  dependencies: [fs_dep, libacl, libarchive, liblzma, dependency('threads')],
+  dependencies: [fs_dep, libacl, libarchive, liblzma, dependency('threads'), noctalia_ui_dep],
 )
 operations_dep = declare_dependency(link_with: operations_lib, include_directories: src_inc,
-  dependencies: [fs_dep, libacl, libarchive, liblzma, dependency('threads')],
+  dependencies: [fs_dep, libacl, libarchive, liblzma, dependency('threads'), noctalia_ui_dep],
 )
 
 libpng = dependency('libpng')
@@ -311,6 +322,8 @@ system_dep = declare_dependency(link_with: system_lib, include_directories: src_
 thumbnails_lib = static_library('luciole-thumbnails',
   files(
     'src/thumbnails/file_icon_cache.cpp',
+    'src/thumbnails/installed_thumbnailers.cpp',
+    'src/thumbnails/preview_highlight.cpp',
     'src/thumbnails/preview_service.cpp',
     'src/thumbnails/preview_metadata.cpp',
     'src/thumbnails/metadata_probe.cpp',
@@ -347,6 +360,7 @@ platform_lib = static_library('luciole-platform',
   files(
     'src/platform/desktop_integration.cpp',
     'src/platform/file_chooser_portal.cpp',
+    'src/platform/modal_dialog.cpp',
     'src/platform/extraction_launcher.cpp',
     'src/platform/file_launcher.cpp',
     'src/platform/launch_activation.cpp',
@@ -379,6 +393,10 @@ ui_lib = static_library('luciole-ui',
     'src/ui/controls/archive_view.cpp',
     'src/ui/controls/bulk_acl_editor.cpp',
     'src/ui/controls/card_style.cpp',
+    'src/ui/controls/disk_usage_chart.cpp',
+    'src/ui/controls/disk_usage_layout.cpp',
+    'src/ui/controls/disk_usage_view.cpp',
+    'src/ui/controls/sunburst_program.cpp',
     'src/ui/controls/operations_view.cpp',
     'src/ui/controls/file_preview_view.cpp',
     'src/ui/controls/file_metadata_view.cpp',
@@ -433,6 +451,7 @@ app = executable('luciole',
     'src/app/page/browser_page.cpp',
     'src/app/page/create_controller.cpp',
     'src/app/page/details_header_controller.cpp',
+    'src/app/page/disk_usage_controller.cpp',
     'src/app/page/dialog_dropdown.cpp',
     'src/app/page/program_controller.cpp',
     'src/app/page/drag_drop_controller.cpp',
@@ -453,6 +472,7 @@ app = executable('luciole',
     'src/app/page/submenu_controller.cpp',
     'src/app/page/transfer_controller.cpp',
     'src/app/page/operations_controller.cpp',
+    'src/app/page/recent_controller.cpp',
     'src/app/page/trash_controller.cpp',
     'src/app/palette_watcher.cpp',
     'src/app/startup_trace.cpp',
@@ -497,6 +517,7 @@ endif
 
 install_data('LICENSE', install_dir: get_option('datadir') / 'licenses/luciole')
 install_subdir(noctalia_ui_assets_dir / 'fonts', install_dir: get_option('datadir') / 'luciole/assets')
+install_subdir('assets/translations', install_dir: get_option('datadir') / 'luciole/assets')
 install_data('assets/completions/luciole.bash',
   install_dir: get_option('datadir') / 'bash-completion/completions',
   rename: 'luciole',

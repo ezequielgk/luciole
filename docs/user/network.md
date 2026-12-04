@@ -41,9 +41,11 @@ A server may not appear because it does not advertise itself or multicast is fil
 
 Open an NFS or SMB share from the sidebar or enter its local mount path. systemd mounts it from your fstab entry or native automount unit, even without `user` in fstab. The share stays in the sidebar while idle.
 
+The fstab options `x-gvfs-show`, `x-gvfs-hide` and `x-gvfs-name` control whether and how a share appears; see [sidebar](sidebar.md#use-drives).
+
 If the automount is stopped or the server is unreachable, Luciole shows an error. File operations, program launches and terminal actions on the share fail the same way instead of using the local folder beneath it.
 
-Permanent deletion refuses a folder that contains a share's mount point, and recursive permission changes skip the share.
+Permanent deletion refuses a folder that contains a mount point, including a share's, and recursive permission changes skip mounted subtrees.
 
 ## Copy and move over the network
 

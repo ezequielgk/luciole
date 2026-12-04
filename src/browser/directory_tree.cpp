@@ -1,5 +1,7 @@
 #include "browser/directory_tree.h"
 
+#include "i18n/i18n.h"
+
 #include <algorithm>
 #include <set>
 
@@ -62,6 +64,11 @@ std::size_t luciole::DirectoryTree::loading() const {
     return pair.second->started && pair.second->session.snapshot().status == DirectoryStatus::Loading;
   });
 }
+bool luciole::DirectoryTree::busy() const {
+  return std::ranges::any_of(m_nodes, [](const auto& pair) {
+    return !pair.second->started || pair.second->session.snapshot().status == DirectoryStatus::Loading;
+  });
+}
 luciole::TreeRowInfo luciole::DirectoryTree::row(EntryId id) const {
   TreeRowInfo result{.depth = m_model.treeDepth(id), .enabled = true, .status = {}};
   const auto* entry = m_model.entry(id);
@@ -75,11 +82,11 @@ luciole::TreeRowInfo luciole::DirectoryTree::row(EntryId id) const {
     const auto& snapshot = node.session.snapshot();
     result.loading = !node.started || snapshot.status == DirectoryStatus::Loading;
     if (result.loading) {
-      result.status = "Loading…";
+      result.status = i18n::tr("sidebar.tree.loading");
     } else if (snapshot.error) {
       result.status = snapshot.error->message;
     } else if (snapshot.status == DirectoryStatus::Ready && snapshot.entries.empty()) {
-      result.status = "Empty";
+      result.status = i18n::tr("sidebar.tree.empty");
     }
   }
   if (m_rejected && m_rejected->first == id) {
@@ -114,7 +121,7 @@ bool luciole::DirectoryTree::expand(EntryId id) {
   }
   const auto entry = *m_model.entry(id);
   if (info.depth >= maxDepth || m_nodes.size() >= maxBranches || cycle(entry)) {
-    m_rejected = {id, cycle(entry) ? "Folder cycle blocked" : "Tree limit reached. Open this folder to continue."};
+    m_rejected = {id, cycle(entry) ? i18n::tr("sidebar.tree.cycle-blocked") : i18n::tr("sidebar.tree.limit-reached")};
     if (m_changed) {
       m_changed();
     }

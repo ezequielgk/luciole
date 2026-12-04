@@ -2,53 +2,22 @@
 
 #include "config/keybinds.h"
 #include "core/application_identity.h"
-#include "core/files/resource_paths.h"
 #include "core/ui_strings.h"
+#include "i18n/i18n.h"
 #include "imaging/pixbuf_image_decoder.h"
-#include "luciole_build_info.h"
 #include "ui/palette_file.h"
+#include "ui/style.h"
 
-#include <cstdlib>
-#include <filesystem>
 #include <string_view>
-#include <system_error>
-
 namespace luciole {
-
-  namespace {
-
-    std::filesystem::path relocatedAssetsDir() {
-      // The binary is built for a fixed prefix, but a release tarball may be unpacked
-      // anywhere: <prefix>/bin/luciole then finds <prefix>/share/<name>/assets.
-      std::error_code ec;
-      const std::filesystem::path executable = std::filesystem::read_symlink("/proc/self/exe", ec);
-      if (ec || executable.empty()) {
-        return {};
-      }
-      return executable.parent_path().parent_path() / "share" / applicationIdentity().name / "assets";
-    }
-
-  } // namespace
-
   void initializeLibrary() {
+    // lib finds assets via LUCIOLE_APP_ASSETS_DIR, then beside the binary (build tree), then the install prefix.
     setApplicationIdentity({.name = "luciole", .envPrefix = "LUCIOLE"});
-    std::filesystem::path assets = LUCIOLE_INSTALL_ASSETSDIR;
-    const char* overridePath = std::getenv("LUCIOLE_ASSETS_DIR");
-    if (overridePath != nullptr && overridePath[0] != '\0') {
-      assets = overridePath;
-    } else {
-      std::error_code ec;
-      if (!std::filesystem::is_directory(assets, ec)) {
-        const std::filesystem::path relocated = relocatedAssetsDir();
-        if (!relocated.empty() && std::filesystem::is_directory(relocated, ec)) {
-          assets = relocated;
-        }
-      }
-    }
-    paths::setAssetRoots({.application = assets, .library = assets});
+    i18n::Service::instance().init();
+    Style::setRtl(i18n::Service::instance().rtl());
     setUiStrings({
-        .keyName = [](std::string_view name) -> std::string { return std::string(keybindKeyNameLabel(name)); },
-        .selectPlaceholder = [] { return std::string("Select…"); },
+        .keyName = [](std::string_view name) { return keybindKeyNameLabel(name); },
+        .selectPlaceholder = [] { return i18n::tr("app.setup.select-placeholder"); },
     });
     installPixbufImageDecoder();
     // PaletteWatcher applies colors.toml once the main loop owner exists.

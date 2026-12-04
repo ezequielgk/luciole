@@ -4,12 +4,18 @@ Move between folders with the location bar, history, search and the keyboard.
 
 ## Edit the location
 
-The location bar shows clickable folder breadcrumbs. Double-click a breadcrumb or unused space, or press `Ctrl+L`, to edit the path. `Tab` accepts a path completion when one is available.
+By default, the location bar shows clickable folder breadcrumbs. Double-click a breadcrumb or unused space, or press `Ctrl+L`, to edit the path. While you type a folder name, the rest of the first matching folder is filled in and selected: keep typing to narrow it, `Backspace` removes it, and `Tab`, `Right`, `End` or `Enter` accept it. `Escape` removes the suggestion; press it again to stop editing. `Tab` accepts a path completion when one is available.
+
+Type or paste the path of a file and press `Enter` to open its folder with that file selected. This also works in the file picker.
 
 Home and its descendants use Home as the breadcrumb root. You can still navigate above it.
 
+Suggestions stay asynchronous while you type a network address. An unavailable or unmounted parent does not prevent you from finishing and submitting the address. Suggestions from remote folders keep their URI form, including escaped spaces and other filename bytes.
+
+Enable **Settings → General → Always Show Full Path** to keep the current folder's absolute path or location URI visible. Click the field to edit it, or press `Ctrl+L` to select the whole address. Press `Enter` to open a location or `Escape` to restore the current address.
+
 > [!TIP]
-> Enable **Settings → General → Single-Click Location Bar to Edit** to start editing with one click on the current breadcrumb or unused space.
+> When breadcrumbs are shown, enable **Settings → General → Single-Click Location Bar to Edit** to start editing with one click on the current breadcrumb or unused space.
 
 ## Search or filter a folder
 
@@ -22,6 +28,8 @@ By default, typing while browsing starts a recursive filename search rooted in t
 Click the field next to the location bar or press `Ctrl+F` to use the same scope. Click the icon at the start of the field, or press `Ctrl+F` again, to switch the scope for the current pane. Clear the query or press `Escape` to return to the folder listing.
 
 Hidden-file and backup-file visibility still apply. Search covers names only; there is no content search or index.
+
+Right-click a single search or filter result and choose **Show in Containing Folder** to leave the query, open its folder and select the item. This also works when the item is already in the current folder.
 
 ## Go back, forward or up
 

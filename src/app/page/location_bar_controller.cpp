@@ -9,6 +9,7 @@
 #include "config/keybinds.h"
 #include "config/settings.h"
 #include "core/input/key_symbols.h"
+#include "i18n/i18n.h"
 #include "platform/desktop_integration.h"
 #include "render/scene/input_dispatcher.h"
 #include "ui/builders.h"
@@ -40,7 +41,13 @@ std::unique_ptr<Flex> LocationBarController::buildLocationArea() {
   );
   breadcrumbScroll->content()->setDirection(FlexDirection::Horizontal);
   breadcrumbScroll->content()->addChild(
-      ui::row({.out = &m_breadcrumbs, .align = FlexAlign::Center, .gap = 0.0F, .height = Style::controlHeight})
+      ui::row(
+          {.out = &m_breadcrumbs,
+           .align = FlexAlign::Center,
+           .gap = 0.0F,
+           .height = Style::controlHeight,
+           .configure = [](Flex& row) { row.setPadding(0.0F, 0.0F, 0.0F, Style::spaceXs); }}
+      )
   );
   auto locationArea = ui::row(
       {.out = &m_locationArea,
@@ -52,11 +59,11 @@ std::unique_ptr<Flex> LocationBarController::buildLocationArea() {
        .flexGrow = 1.0F},
       ui::button(
           {.out = &m_adminButton,
-           .text = "Administrator",
+           .text = i18n::tr("location.admin.badge"),
            .glyph = "shield-lock",
            .controlHeight = Style::controlHeightSm,
            .variant = ButtonVariant::Secondary,
-           .tooltip = "Administrator access · Return to normal access",
+           .tooltip = i18n::tr("location.admin.tooltip"),
            .visible = false,
            .participatesInLayout = false,
            .onClick = [this] { m_page.dispatchAction(luciole::BrowserAction::LeaveAdmin); }}
@@ -64,7 +71,7 @@ std::unique_ptr<Flex> LocationBarController::buildLocationArea() {
       std::move(breadcrumbScroll),
       ui::input(
           {.out = &m_location,
-           .placeholder = "Location",
+           .placeholder = i18n::tr("common.location"),
            .frameVisible = false,
            .minLayoutWidth = 72.0F,
            .flexGrow = 1.0F,
@@ -73,7 +80,10 @@ std::unique_ptr<Flex> LocationBarController::buildLocationArea() {
            .onChange = [this](const std::string& text) { requestCompletions(text); },
            .onSubmit =
                [this](const std::string& text) {
-                 m_locationInvalid = !m_page.browser().openText(text);
+                 m_locationInvalid =
+                     !m_page.locationBrowser().openTypedText(text, [this](const luciole::Location& file) {
+                       m_page.revealOnReload({file});
+                     });
                  if (!m_locationInvalid) {
                    endLocationEdit(true);
                  }
@@ -84,6 +94,22 @@ std::unique_ptr<Flex> LocationBarController::buildLocationArea() {
                  if (m_editingLocation) {
                    endLocationEdit(false);
                  }
+               },
+           .configure =
+               [this](Input& input) {
+                 input.setOnFocusGain([this] {
+                   if (m_page.settings().alwaysShowFullPath && !m_editingLocation) {
+                     m_editingLocation = true;
+                     m_location->inputArea()->requestTooltipRefresh();
+                     m_page.requestSync();
+                   }
+                 });
+                 input.inputArea()->setTooltipProvider([this] -> TooltipContent {
+                   if (!m_editingLocation && !m_location->value().empty()) {
+                     return m_location->value();
+                   }
+                   return {};
+                 });
                }}
       )
   );
@@ -114,7 +140,7 @@ std::unique_ptr<Flex> LocationBarController::buildSearchArea() {
       ),
       ui::input(
           {.out = &m_filterInput,
-           .placeholder = "Search files…",
+           .placeholder = i18n::tr("location.search.recursive-placeholder"),
            .controlHeight = Style::controlHeight,
            .horizontalPadding = 0.0F,
            .clearButtonEnabled = true,
@@ -136,7 +162,7 @@ std::unique_ptr<Flex> LocationBarController::buildSearchArea() {
                    m_page.browser().setSearchComposing(composing);
                  });
                  input.setClearButtonWidth(24.0F);
-                 input.inputArea()->setTooltip("Search names in this folder and all subfolders");
+                 input.inputArea()->setTooltip(i18n::tr("location.search.recursive-hint"));
                  input.setOnFocusGain([this] {
                    m_filterOpen = true;
                    m_page.requestSync();
@@ -172,8 +198,15 @@ bool LocationBarController::textFocused() const {
       || (m_filterInput != nullptr && m_page.dispatcher().focusedArea() == m_filterInput->inputArea());
 }
 
+std::span<const std::pair<luciole::Location, Button*>> LocationBarController::breadcrumbs() const {
+  if (!m_breadcrumbScroll->visible()) {
+    return {};
+  }
+  return m_dropBreadcrumbs;
+}
+
 bool LocationBarController::breadcrumbsContain(float x, float y) const {
-  return !m_editingLocation && m_breadcrumbScroll->containsScenePoint(x, y);
+  return m_breadcrumbScroll->visible() && m_breadcrumbScroll->containsScenePoint(x, y);
 }
 
 bool LocationBarController::completeOnTab(std::uint32_t modifiers) {
@@ -201,13 +234,13 @@ void LocationBarController::pointer(const PointerEvent& event, float x, float y)
 }
 
 bool LocationBarController::press(const PointerEvent& event, float x, float y) {
-  if (event.type != PointerEvent::Type::Button || !event.pressed) {
+  if (event.type != PointerEvent::Type::Button || !event.pressed || m_page.settings().alwaysShowFullPath) {
     return false;
   }
   const bool twice = event.button == BTN_LEFT
       && m_lastBreadcrumb
       && !m_editingLocation
-      && m_page.browser().model().snapshot().location == m_lastBreadcrumb
+      && m_page.locationBrowser().model().snapshot().location == m_lastBreadcrumb
       && std::chrono::steady_clock::now() - m_breadcrumbClickTime < std::chrono::milliseconds(400)
       && std::abs(x - m_breadcrumbClickX) <= 6.0F
       && std::abs(y - m_breadcrumbClickY) <= 6.0F;
@@ -221,11 +254,11 @@ bool LocationBarController::press(const PointerEvent& event, float x, float y) {
       && localX < m_locationArea->width()
       && localY < m_locationArea->height()) {
     // Recognize the second press across the ancestor navigation's scene rebuild.
-    m_breadcrumbEditTarget = m_page.browser().model().snapshot().location;
+    m_breadcrumbEditTarget = m_page.locationBrowser().model().snapshot().location;
     m_page.requestSync();
     return true;
   }
-  const auto& location = m_page.browser().model().snapshot().location;
+  const auto& location = m_page.locationBrowser().model().snapshot().location;
   const bool singleClickEdit = m_page.settings().singleClickLocationEdit;
   const bool canEditHere =
       event.button == BTN_LEFT
@@ -243,7 +276,7 @@ bool LocationBarController::press(const PointerEvent& event, float x, float y) {
     const bool twice = !singleClickEdit
         && m_blankLocationClick
         && m_blankLocationClick->location == location
-        && m_blankLocationClick->context == m_page.browser().contextSerial()
+        && m_blankLocationClick->context == m_page.locationBrowser().contextSerial()
         && now - m_blankLocationClick->time < std::chrono::milliseconds(400)
         && std::abs(x - m_blankLocationClick->x) <= 6.0F
         && std::abs(y - m_blankLocationClick->y) <= 6.0F;
@@ -253,7 +286,7 @@ bool LocationBarController::press(const PointerEvent& event, float x, float y) {
       m_page.surface().requestUpdate();
       return true;
     }
-    m_blankLocationClick = LocationBlankClick{*location, m_page.browser().contextSerial(), now, x, y};
+    m_blankLocationClick = LocationBlankClick{*location, m_page.locationBrowser().contextSerial(), now, x, y};
   } else {
     m_blankLocationClick.reset();
   }
@@ -266,7 +299,8 @@ void LocationBarController::keyPressed() {
 }
 
 bool LocationBarController::menuKey(const KeyboardEvent& event) {
-  if (luciole::keybindMatches(luciole::KeybindCommand::ContextMenu, event.sym, event.modifiers)) {
+  if (m_breadcrumbScroll->visible()
+      && luciole::keybindMatches(luciole::KeybindCommand::ContextMenu, event.sym, event.modifiers)) {
     if (m_breadcrumbOverflow
         && m_breadcrumbOverflow->visible()
         && m_page.dispatcher().focusedArea() == m_breadcrumbOverflow->inputArea()) {
@@ -323,45 +357,48 @@ void LocationBarController::focusResults() {
   }
 }
 
-bool LocationBarController::syncLocation(const std::optional<luciole::Location>& location) {
+void LocationBarController::syncLocation(const std::optional<luciole::Location>& location, bool viewMoved) {
+  // The filter belongs to the focused view; it stays open while only the deepest Miller column changes.
+  if (viewMoved) {
+    m_filterOpen = false;
+    if (m_page.dispatcher().focusedArea() == m_filterInput->inputArea()) {
+      m_page.dispatcher().setFocus(m_page.fileList()->focusArea());
+    }
+  }
   const auto uri = location ? location->uri() : std::string{};
   if (uri == m_displayedLocation) {
-    return false;
+    return;
   }
   clearCompletions();
   if (location != m_lastBreadcrumb) {
     m_lastBreadcrumb.reset();
   }
-  m_filterOpen = false;
-  if (m_page.dispatcher().focusedArea() == m_filterInput->inputArea() || m_editingLocation) {
+  if (m_editingLocation) {
     m_page.dispatcher().setFocus(m_page.fileList()->focusArea());
   }
   m_editingLocation = false;
-  m_location->setVisible(false);
-  m_location->setParticipatesInLayout(false);
-  m_breadcrumbScroll->setVisible(true);
-  m_breadcrumbScroll->setParticipatesInLayout(true);
   m_breadcrumbsDirty = true;
   m_displayedLocation = uri;
-  m_location->setValue(location ? luciole::locationEditText(*location) : std::string{});
+  setLocationText(location);
   m_locationInvalid = false;
-  return true;
 }
 
 void LocationBarController::sync() {
-  const auto& location = m_page.browser().model().snapshot().location;
+  const auto& location = m_page.locationBrowser().model().snapshot().location;
   const bool admin = location && location->isAdmin();
+  syncLocationVisibility();
   syncAdministrator();
   m_location->setInvalid(m_locationInvalid);
   const bool recursive = m_page.browser().searchRecursive();
   m_scopeButton->setGlyph(recursive ? "search" : "filter");
   m_scopeButton->setTooltip(
-      recursive ? "Searching subfolders: click to filter the current folder only"
-                : "Filtering the current folder: click to search subfolders"
+      recursive ? i18n::tr("location.search.recursive-tooltip") : i18n::tr("location.search.filter-tooltip")
   );
-  m_filterInput->setPlaceholder(recursive ? "Search files…" : "Filter files…");
+  m_filterInput->setPlaceholder(
+      recursive ? i18n::tr("location.search.recursive-placeholder") : i18n::tr("location.search.filter-placeholder")
+  );
   m_filterInput->inputArea()->setTooltip(
-      recursive ? "Search names in this folder and all subfolders" : "Filter names in the current folder only"
+      recursive ? i18n::tr("location.search.recursive-hint") : i18n::tr("location.search.filter-hint")
   );
   if (!m_filterInput->composing() && m_filterInput->value() != m_page.browser().searchQuery()) {
     m_filterInput->setValue(m_page.browser().searchQuery());
@@ -383,18 +420,42 @@ void LocationBarController::sync() {
 
 bool LocationBarController::onFrame() {
   if (const auto target = std::exchange(m_breadcrumbEditTarget, std::nullopt);
-      target && target == m_page.browser().model().snapshot().location) {
+      target && target == m_page.locationBrowser().model().snapshot().location) {
     beginLocationEdit();
     return true;
   }
   return false;
 }
 
+void LocationBarController::setLocationText(const std::optional<luciole::Location>& location) {
+  m_typedText = location ? luciole::locationEditText(*location) : std::string{};
+  m_location->setValue(m_typedText);
+  m_location->inputArea()->requestTooltipRefresh();
+}
+
+void LocationBarController::syncLocationVisibility() {
+  const bool showInput = m_editingLocation || m_page.settings().alwaysShowFullPath;
+  if (!m_editingLocation && showInput && m_breadcrumbScroll->visible()) {
+    keyPressed();
+    m_breadcrumbEditTarget.reset();
+    for (const auto* node = static_cast<const Node*>(m_page.dispatcher().focusedArea()); node; node = node->parent()) {
+      if (node == m_breadcrumbScroll) {
+        m_page.focusFileList();
+        break;
+      }
+    }
+  }
+  m_location->setVisible(showInput);
+  m_location->setParticipatesInLayout(showInput);
+  m_breadcrumbScroll->setVisible(!showInput);
+  m_breadcrumbScroll->setParticipatesInLayout(!showInput);
+}
+
 void LocationBarController::syncAdministrator() {
-  const auto& location = m_page.browser().model().snapshot().location;
+  const auto& location = m_page.locationBrowser().model().snapshot().location;
   const bool compact = m_page.surface().width() < 760;
   const bool shown = location && location->isAdmin() && !(compact && m_editingLocation);
-  m_adminButton->setText(compact ? "" : "Administrator");
+  m_adminButton->setText(compact ? "" : i18n::tr("location.admin.badge"));
   m_adminButton->setVisible(shown);
   m_adminButton->setParticipatesInLayout(shown);
 }
@@ -404,7 +465,7 @@ void LocationBarController::prepareLayout() {
   const float searchWidth = std::clamp(static_cast<float>(m_page.surface().width()) * 0.22F, 148.0F, 220.0F);
   m_searchArea->setMinWidth(searchWidth);
   m_searchArea->setMaxWidth(searchWidth);
-  if (m_breadcrumbsDirty) {
+  if (m_breadcrumbsDirty && m_breadcrumbScroll->visible()) {
     m_breadcrumbsDirty = false;
     rebuildBreadcrumbs();
   }
@@ -413,6 +474,7 @@ void LocationBarController::prepareLayout() {
 void LocationBarController::clearCompletions() {
   m_pathCompletion.cancel();
   m_completionText.clear();
+  m_inlineText.clear();
   m_completionItems = {};
   m_completionIndex.reset();
   m_completionDirty = true;
@@ -420,26 +482,39 @@ void LocationBarController::clearCompletions() {
 }
 
 void LocationBarController::requestCompletions(const std::string& text) {
-  clearCompletions();
-  if (!m_editingLocation || !m_page.browser().model().snapshot().location || m_location->composing()) {
-    return;
-  }
+  const bool grew = text.size() > m_typedText.size() && text.starts_with(m_typedText);
+  m_typedText = text;
   const auto edit = m_location->textInputState();
-  if (edit.cursor != static_cast<std::int32_t>(text.size()) || edit.anchor != edit.cursor) {
+  if (!m_editingLocation
+      || !m_page.locationBrowser().model().snapshot().location
+      || m_location->composing()
+      || edit.cursor != static_cast<std::int32_t>(text.size())
+      || edit.anchor != edit.cursor) {
+    clearCompletions();
     return;
   }
-  const auto context = m_page.browser().contextSerial();
+  // Keep the shown list until the new results replace it, so the dropdown does not blink on every keystroke.
+  m_completionText.clear();
+  m_inlineText.clear();
+  m_completionIndex.reset();
+  m_completionDirty = true;
+  m_page.surface().requestLayout();
+  auto& browser = m_page.locationBrowser();
+  const auto context = browser.contextSerial();
   m_pathCompletion.complete(
-      text, *m_page.browser().model().snapshot().location, m_page.browser().model().filter().showHidden,
-      [this, text, context](luciole::PathSuggestions suggestions) {
-        if (!m_editingLocation
-            || context != m_page.browser().contextSerial()
-            || m_location->value() != text
-            || m_location->composing()) {
+      text, *browser.model().snapshot().location, browser.model().filter().showHidden,
+      [this, text, context, grew](luciole::PathSuggestions suggestions) {
+        // A newer request owns a changed value; any other mismatch drops the kept list.
+        if (m_location->value() != text) {
           return;
         }
         const auto edit = m_location->textInputState();
-        if (edit.cursor != static_cast<std::int32_t>(text.size()) || edit.anchor != edit.cursor) {
+        if (!m_editingLocation
+            || context != m_page.locationBrowser().contextSerial()
+            || m_location->composing()
+            || edit.cursor != static_cast<std::int32_t>(text.size())
+            || edit.anchor != edit.cursor) {
+          clearCompletions();
           return;
         }
         m_completionText = text;
@@ -448,6 +523,15 @@ void LocationBarController::requestCompletions(const std::string& text) {
         m_completionIndex.reset();
         m_completionDirty = true;
         m_page.surface().requestLayout();
+        // Fill in the first match after the caret, selected, while the user is typing a partial name.
+        if (grew && !text.ends_with('/') && text != "~" && !m_completionItems.items.empty()) {
+          const auto& first = m_completionItems.items.front().text;
+          if (first.size() > text.size() && first.starts_with(text)) {
+            m_inlineText = first;
+            m_location->setValue(first);
+            m_location->selectRange(text.size(), first.size());
+          }
+        }
       }
   );
 }
@@ -459,10 +543,11 @@ void LocationBarController::acceptCompletion(std::size_t index, bool navigate) {
   const auto suggestion = m_completionItems.items[index];
   clearCompletions();
   if (navigate) {
-    m_page.browser().open(suggestion.location);
+    m_page.locationBrowser().open(suggestion.location);
     endLocationEdit(true);
   } else {
     m_location->setValue(suggestion.text);
+    m_typedText = suggestion.text;
     m_location->selectRange(suggestion.text.size(), suggestion.text.size());
     m_page.dispatcher().setFocus(m_location->inputArea());
   }
@@ -470,11 +555,16 @@ void LocationBarController::acceptCompletion(std::size_t index, bool navigate) {
 
 bool LocationBarController::completionKey(std::uint32_t key, std::uint32_t modifiers) {
   const auto edit = m_location->textInputState();
+  const bool inlineShown = !m_inlineText.empty()
+      && m_location->value() == m_inlineText
+      && edit.anchor == static_cast<std::int32_t>(m_completionText.size())
+      && edit.cursor == static_cast<std::int32_t>(m_inlineText.size());
   if (m_location->composing()
-      || m_completionContext != m_page.browser().contextSerial()
-      || m_location->value() != m_completionText
-      || edit.cursor != static_cast<std::int32_t>(m_completionText.size())
-      || edit.anchor != edit.cursor) {
+      || m_completionContext != m_page.locationBrowser().contextSerial()
+      || (!inlineShown
+          && (m_location->value() != m_completionText
+              || edit.cursor != static_cast<std::int32_t>(m_completionText.size())
+              || edit.anchor != edit.cursor))) {
     clearCompletions();
     return false;
   }
@@ -488,6 +578,9 @@ bool LocationBarController::completionKey(std::uint32_t key, std::uint32_t modif
     return false;
   }
   if (cancel) {
+    if (inlineShown) {
+      m_location->setValue(m_completionText);
+    }
     clearCompletions();
     return true;
   }
@@ -525,12 +618,13 @@ void LocationBarController::layoutCompletions(Renderer& renderer) {
     }
     if (m_completionItems.items.size() > pageSize || m_completionItems.truncated) {
       entries.push_back(
-          {.label = m_completionItems.truncated ? "More matches; type to narrow" : "Arrow keys for more matches",
+          {.label = m_completionItems.truncated ? i18n::tr("location.suggestions.more-matches")
+                                                : i18n::tr("location.suggestions.more-hint"),
            .enabled = false}
       );
     }
     if (!m_completionItems.error.empty() && entries.empty()) {
-      entries.push_back({.label = "Folder suggestions unavailable", .enabled = false});
+      entries.push_back({.label = i18n::tr("location.suggestions.unavailable"), .enabled = false});
     }
     const bool visible = m_editingLocation && !entries.empty() && m_page.popupSurface() == nullptr;
     m_completionFrame->setVisible(visible);
@@ -565,15 +659,8 @@ void LocationBarController::beginLocationEdit() {
   clearCompletions();
   m_editingLocation = true;
   m_locationInvalid = false;
-  m_location->setValue(
-      m_page.browser().model().snapshot().location
-          ? luciole::locationEditText(*m_page.browser().model().snapshot().location)
-          : std::string{}
-  );
-  m_location->setVisible(true);
-  m_location->setParticipatesInLayout(true);
-  m_breadcrumbScroll->setVisible(false);
-  m_breadcrumbScroll->setParticipatesInLayout(false);
+  setLocationText(m_page.locationBrowser().model().snapshot().location);
+  syncLocationVisibility();
   m_page.dispatcher().setFocus(m_location->inputArea());
   m_location->selectAll();
   m_page.requestSync();
@@ -583,12 +670,12 @@ void LocationBarController::endLocationEdit(bool focusFiles) {
   clearCompletions();
   m_editingLocation = false;
   m_locationInvalid = false;
-  m_location->setVisible(false);
-  m_location->setParticipatesInLayout(false);
-  m_breadcrumbScroll->setVisible(true);
-  m_breadcrumbScroll->setParticipatesInLayout(true);
+  setLocationText(m_page.locationBrowser().model().snapshot().location);
+  syncLocationVisibility();
   if (focusFiles) {
     m_page.dispatcher().setFocus(m_page.fileList()->focusArea());
+  } else if (m_page.settings().alwaysShowFullPath && m_location->inputArea()->focused()) {
+    m_page.dispatcher().setFocus(nullptr);
   }
   m_page.requestSync();
 }
@@ -600,7 +687,7 @@ void LocationBarController::breadcrumbClick(const luciole::Location& target, con
     m_breadcrumbClickX = pointer->sceneX;
     m_breadcrumbClickY = pointer->sceneY;
   }
-  m_page.browser().open(target);
+  m_page.locationBrowser().open(target);
   m_page.dispatcher().setFocus(m_page.fileList()->focusArea());
 }
 
@@ -610,7 +697,7 @@ void LocationBarController::openBreadcrumbOverflow() {
   }
   m_lastBreadcrumb.reset();
   m_blankLocationClick.reset();
-  const auto context = m_page.browser().contextSerial();
+  const auto context = m_page.locationBrowser().contextSerial();
   std::vector<luciole::Location> targets;
   std::vector<ContextMenuControlEntry> entries;
   for (std::size_t index = 0; index < m_firstBreadcrumb; ++index) {
@@ -621,7 +708,9 @@ void LocationBarController::openBreadcrumbOverflow() {
   m_menus.showContextMenu(
       std::move(entries),
       [this, context, targets = std::move(targets)](int id) {
-        if (context == m_page.browser().contextSerial() && id >= 0 && static_cast<std::size_t>(id) < targets.size()) {
+        if (context == m_page.locationBrowser().contextSerial()
+            && id >= 0
+            && static_cast<std::size_t>(id) < targets.size()) {
           breadcrumbClick(targets[static_cast<std::size_t>(id)]);
         }
       },
@@ -633,7 +722,7 @@ bool LocationBarController::layoutBreadcrumbs(Renderer& renderer) {
   if (!m_breadcrumbScroll->visible() || m_breadcrumbParts.empty()) {
     return false;
   }
-  const float available = m_breadcrumbScroll->contentViewportWidth();
+  const float available = m_breadcrumbScroll->contentViewportWidth() - m_breadcrumbs->paddingLeft();
   if (available == m_breadcrumbLayoutWidth
       && renderer.renderScale() == m_breadcrumbRenderScale
       && renderer.textMetricsGeneration() == m_breadcrumbMetricsGeneration) {
@@ -711,7 +800,7 @@ void LocationBarController::rebuildBreadcrumbs() {
   while (!m_breadcrumbs->children().empty()) {
     m_breadcrumbs->removeChild(m_breadcrumbs->children().back().get());
   }
-  const auto& location = m_page.browser().model().snapshot().location;
+  const auto& location = m_page.locationBrowser().model().snapshot().location;
   if (!location) {
     return;
   }
@@ -723,7 +812,7 @@ void LocationBarController::rebuildBreadcrumbs() {
            .glyphSize = Style::baseGlyphSize,
            .controlHeight = Style::controlHeightSm,
            .variant = ButtonVariant::Ghost,
-           .tooltip = "Parent folders",
+           .tooltip = i18n::tr("location.breadcrumb.parents"),
            .paddingH = Style::spaceSm,
            .onClick = [this] { openBreadcrumbOverflow(); }}
       )

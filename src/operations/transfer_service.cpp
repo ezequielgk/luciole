@@ -6,6 +6,8 @@
 #include "fs/gio_interop.h"
 #include "fs/posix_fd.h"
 #include "fs/system_mounts.h"
+#include "fs/transfer_types.h"
+#include "i18n/i18n.h"
 #include "operations/conflict_gate.h"
 #include "operations/copied_move_receipt.h"
 #include "operations/copy_receipt.h"
@@ -14,22 +16,34 @@
 #include "operations/operation_history.h"
 #include "operations/provider_transfer.h"
 #include "operations/transfer_copy.h"
+#include "operations/transfer_estimate.h"
 #include "operations/transfer_staging.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <deque>
 #include <fcntl.h>
 #include <filesystem>
 #include <glib.h>
+#include <limits>
 #include <map>
 #include <set>
+#include <span>
 #include <sys/stat.h>
 #include <tuple>
 #include <utility>
 
 namespace {
   using namespace luciole::transfer;
+
+  // Provider history keeps its storage on network destinations. Phones cannot all move it between folders, and
+  // application history verifies them by object identity instead.
+  bool keepsProviderHistory(const luciole::TransferRequest& request) {
+    return !request.destination.isNative() && !luciole::transferDeviceDestination(request.destination);
+  }
 
   struct Job {
     explicit Job(luciole::TransferRequest transfer) : request(std::move(transfer)) {}
@@ -62,15 +76,17 @@ namespace {
         g_uri_unref
     );
     if (!parsed) {
-      return "[invalid location]";
+      return i18n::tr("transfer.result.invalid-location");
     }
     const luciole::GString safe(g_uri_to_string_partial(parsed.get(), G_URI_HIDE_PASSWORD));
-    return safe ? safe.get() : "[invalid location]";
+    return safe ? std::string(safe.get()) : i18n::tr("transfer.result.invalid-location");
   }
 
   std::string jobReport(const std::vector<luciole::TransferResult>& results) {
-    std::string report = "Transfer results\n";
-    constexpr std::array labels{"Moved", "Copied", "Skipped", "Failed", "Cancelled", "Partial", "Linked", "Deleted"};
+    std::string report = i18n::tr("transfer.result.title") + "\n";
+    constexpr std::array labelKeys{"transfer.result.moved",  "transfer.result.copied", "common.skipped",
+                                   "common.failed",          "common.cancelled",       "transfer.result.partial",
+                                   "transfer.result.linked", "transfer.result.deleted"};
     std::function<void(const luciole::TransferResult&)> append = [&](const auto& result) {
       if (report.size() > 16 * 1024 * 1024) {
         return;
@@ -78,8 +94,8 @@ namespace {
       report += reportUri(result.source)
           + (result.destination ? " -> " + reportUri(*result.destination) : "")
           + "\n  "
-          + labels.at(static_cast<std::size_t>(result.outcome));
-      report += result.retryable ? " (retry available)" : "";
+          + i18n::tr(labelKeys.at(static_cast<std::size_t>(result.outcome)));
+      report += result.retryable ? " " + i18n::tr("transfer.result.retry-available") : "";
       report += result.error ? "\n  " + result.error->message + "\n" : "\n";
       for (const auto& child : result.children) {
         append(child);
@@ -89,26 +105,119 @@ namespace {
       append(result);
     }
     if (report.size() > 16 * 1024 * 1024) {
-      report += "\nReport truncated.\n";
+      report += "\n" + i18n::tr("transfer.result.truncated") + "\n";
     }
     return report;
   }
 
+  // Cumulative progress written by a transfer worker and read by the main loop.
+  struct Meter {
+    std::atomic<std::size_t> completed{0}, expectedFiles{0}, filesDone{0};
+    std::atomic<std::uint64_t> expectedBytes{0};
+    std::atomic<bool> totalsKnown{false}, totalsPartial{false}, estimating{false};
+    std::atomic<std::shared_ptr<const std::string>> currentName;
+    // Clears every counter. History replay measures nothing, so it passes `measuring` false.
+    void reset(bool measuring) {
+      completed.store(0);
+      expectedBytes.store(0);
+      expectedFiles.store(0);
+      filesDone.store(0);
+      totalsKnown.store(false);
+      totalsPartial.store(false);
+      estimating.store(measuring);
+      currentName.store(nullptr);
+    }
+  };
+
   luciole::FileError cancelledError() {
-    return {.kind = luciole::FileErrorKind::Cancelled, .message = "Transfer cancelled."};
+    return {.kind = luciole::FileErrorKind::Cancelled, .message = i18n::tr("transfer.service.cancelled")};
   }
 } // namespace
+
+luciole::TransferRateMeter::Reading luciole::TransferRateMeter::sampleAt(Clock::time_point now, std::uint64_t bytes) {
+  if (!m_samples.empty() && now - m_samples.back().first < kSampleGap) {
+    return {m_rate, smoothedValue()};
+  }
+  if (!m_lastProgressAt || bytes > m_lastBytes) {
+    m_lastBytes = bytes;
+    m_lastProgressAt = now;
+  }
+  m_samples.emplace_back(now, bytes);
+  while (m_samples.size() > 1 && now - m_samples.front().first > kWindow) {
+    m_samples.pop_front();
+  }
+  // Every older sample aged out, so the last rate describes a past moment.
+  if (m_samples.size() == 1) {
+    m_rate.reset();
+    m_etaRate.reset();
+    m_lastSmoothAt.reset();
+  }
+  const auto span = std::chrono::duration_cast<std::chrono::microseconds>(now - m_samples.front().first).count();
+  if (m_samples.size() > 1 && span >= 400000) {
+    const auto spanUs = static_cast<std::uint64_t>(span);
+    const std::uint64_t delta = bytes >= m_samples.front().second ? bytes - m_samples.front().second : 0;
+    constexpr std::uint64_t kMicrosPerSec = 1000000U;
+    const std::uint64_t whole = delta / spanUs;
+    const std::uint64_t rem = delta % spanUs;
+    const std::uint64_t current = whole >= std::numeric_limits<std::uint64_t>::max() / kMicrosPerSec
+        ? std::numeric_limits<std::uint64_t>::max()
+        : whole * kMicrosPerSec + (rem * kMicrosPerSec) / spanUs;
+    m_rate = current;
+    if (current == 0) {
+      // Clear stale ETA once bytes have not advanced for a full window.
+      if (m_lastProgressAt && now - *m_lastProgressAt >= kWindow) {
+        m_etaRate.reset();
+        m_lastSmoothAt.reset();
+      }
+    } else if (!m_etaRate || !m_lastSmoothAt) {
+      m_etaRate = static_cast<double>(current);
+      m_lastSmoothAt = now;
+    } else {
+      const double dt = std::chrono::duration<double>(now - *m_lastSmoothAt).count();
+      const double alpha = 1.0 - std::exp(-std::clamp(dt, 0.0, 30.0) / kEtaTauSeconds);
+      m_etaRate = *m_etaRate + alpha * (static_cast<double>(current) - *m_etaRate);
+      m_lastSmoothAt = now;
+    }
+  }
+  return {m_rate, smoothedValue()};
+}
+
+void luciole::TransferRateMeter::reset() {
+  m_samples.clear();
+  m_rate.reset();
+  m_etaRate.reset();
+  m_lastSmoothAt.reset();
+  m_lastBytes = 0;
+  m_lastProgressAt.reset();
+}
+
+std::optional<std::uint64_t> luciole::TransferRateMeter::smoothedValue() const {
+  if (!m_etaRate || !std::isfinite(*m_etaRate) || *m_etaRate < 0.5) {
+    return {};
+  }
+  constexpr double kTwoPow64 = 0x1p64;
+  const double rounded = std::round(*m_etaRate);
+  if (rounded >= kTwoPow64) {
+    return std::numeric_limits<std::uint64_t>::max();
+  }
+  return static_cast<std::uint64_t>(rounded);
+}
 
 struct luciole::TransferService::State {
   std::function<void()> changed;
   bool active = false;
   TransferAction action = TransferAction::Move;
   std::size_t total = 0;
-  std::atomic<std::size_t> completed{0};
   transfer::WritebackOps writeback;
   std::atomic<TransferFlush> flush{TransferFlush::None};
+  std::optional<std::chrono::steady_clock::time_point> startedAt, finishedAt;
   std::atomic<std::uint64_t> bytes{0};
+  Meter meter;
+  TransferRateMeter rate;
   CancelToken token;
+  std::shared_ptr<transfer::PauseState> pause = std::make_shared<transfer::PauseState>();
+  // True while a native, non-link run offers pause; provider, link and replay paths have no park points.
+  bool pauseCapable = false;
   std::vector<TransferResult> results;
   Gate gate;
   std::uint64_t jobId = 0;
@@ -120,14 +229,31 @@ struct luciole::TransferService::State {
   bool historyRetired = false;
   bool operationHistory = false;
 
+  // Clears the worker counters and the reader-side rate.
+  void resetProgress(bool measuring) {
+    meter.reset(measuring);
+    rate.reset();
+  }
   void beginTransfer(const TransferRequest& request, bool retry) {
     active = true;
+    // Elapsed time covers the attempt being started now, so a retry measures the retry.
+    startedAt = std::chrono::steady_clock::now();
+    finishedAt.reset();
     action = request.action;
     total = request.sources.size();
-    completed.store(0);
     bytes.store(0);
+    // Retries may revisit only failed children of a merged folder, links write no payload bytes, and
+    // unsupported schemes skip measurement.
+    resetProgress(
+        !retry && request.action != TransferAction::Link && std::ranges::all_of(request.sources, measurableSource)
+    );
     flush.store(TransferFlush::None);
     token = CancelToken{};
+    // Each run starts unpaused, whatever the previous run left behind.
+    pause = std::make_shared<transfer::PauseState>();
+    pauseCapable = request.action != TransferAction::Link
+        && request.destination.isNative()
+        && std::ranges::all_of(request.sources, [](const auto& source) { return source.isNative(); });
     receipt.reset();
     copyReceipt.reset();
     historyRetired = false;
@@ -197,8 +323,8 @@ namespace {
               existing.st_mtim.tv_sec < 0 ? std::nullopt : std::optional<std::uint64_t>(existing.st_mtim.tv_sec),
           .canMerge = allowMerge && folders,
           .canApplyToAll = allowMerge,
-          .scopeLabel = folders ? "Apply to remaining folder conflicts in this job"
-                                : "Apply to remaining conflicts of these types in this job"
+          .scopeLabel =
+              folders ? i18n::tr("transfer.conflict.apply-all-folders") : i18n::tr("transfer.conflict.apply-all")
       };
       const auto answer = gate.ask(std::move(conflict), token, published);
       if (!answer) {
@@ -224,14 +350,14 @@ namespace {
     }
   }
 
-  std::vector<luciole::TransferResult> retryJob(Job& job, Work& work, std::atomic<std::size_t>& completed) {
+  std::vector<luciole::TransferResult> retryJob(Job& job, Work& work, Meter& meter) {
     auto outcomes = job.outcomes;
     for (const auto& node : job.nodes) {
       if (node) {
         execute(*node, job.request.action, work, true);
         outcomes.at(node->source.index) = snapshot(*node);
       }
-      completed.fetch_add(1);
+      meter.completed.fetch_add(1);
     }
     finishTransfers(job, work, outcomes);
     return outcomes;
@@ -298,7 +424,155 @@ namespace {
     };
   }
 
-  std::vector<luciole::TransferResult> runFirst(Job& job, Work& work, std::atomic<std::size_t>& completed) {
+  void addBytes(std::uint64_t& total, std::uint64_t delta, bool& partial) {
+    if (delta > std::numeric_limits<std::uint64_t>::max() - total) {
+      total = std::numeric_limits<std::uint64_t>::max();
+      partial = true;
+    } else {
+      total += delta;
+    }
+  }
+
+  // Returns true when moving `source` to `destination` will stay on one mount and rename without streaming bytes.
+  bool sameMountRename(
+      const Source& source, const struct stat& destStat, int destFd, luciole::TransferAction action,
+      std::map<std::string, bool>& parentSameMount
+  ) {
+    if (action != luciole::TransferAction::Move || source.metadata.st_dev != destStat.st_dev) {
+      return false;
+    }
+    if (destFd < 0) {
+      return true;
+    }
+    // Cache by parent path rather than (st_dev, st_ino) because bind mounts share device and inode but differ in mount
+    // ID.
+    if (const auto found = parentSameMount.find(source.parentPath); found != parentSameMount.end()) {
+      return found->second;
+    }
+    bool same = true;
+    const luciole::Fd parentFd(::open(source.parentPath.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+    if (parentFd.valid()) {
+      try {
+        same = luciole::sameMount(parentFd.get(), destFd);
+      } catch (const luciole::FileErrorException&) {
+        same = false;
+      }
+    }
+    parentSameMount.emplace(source.parentPath, same);
+    return same;
+  }
+
+  // Measures streamed sources after executor-side overlap classification so denominators match actual work.
+  // Charges the 5-second budget to network/provider scans and native classification probes without capping
+  // ordinary local directory walks. A paused job parks between sources and at each published snapshot.
+  void measureSources(
+      Meter& meter, std::span<const luciole::Location> sources, const luciole::CancelToken& token,
+      const std::shared_ptr<luciole::transfer::PauseState>& pause, luciole::SourceEstimate initial = {},
+      bool regularFilesOnly = false
+  ) {
+    if (!meter.estimating.load()) {
+      return;
+    }
+    if (sources.empty() && initial.bytes == 0 && initial.files == 0 && !initial.partial) {
+      meter.estimating.store(false);
+      return;
+    }
+    using Clock = std::chrono::steady_clock;
+    auto networkRemaining = std::chrono::microseconds(5000000);
+    auto nativeProbeRemaining = std::chrono::microseconds(250000);
+    const auto toBudgetMs = [](std::chrono::microseconds remaining) {
+      if (remaining <= std::chrono::microseconds(0)) {
+        return std::chrono::milliseconds(0);
+      }
+      return std::chrono::milliseconds((remaining.count() + 999) / 1000);
+    };
+    const auto chargeBudget = [&](std::chrono::microseconds spent, bool native) {
+      if (spent <= std::chrono::microseconds(0)) {
+        return;
+      }
+      if (networkRemaining > std::chrono::microseconds(0)) {
+        networkRemaining = spent >= networkRemaining ? std::chrono::microseconds(0) : networkRemaining - spent;
+      } else if (native) {
+        nativeProbeRemaining =
+            spent >= nativeProbeRemaining ? std::chrono::microseconds(0) : nativeProbeRemaining - spent;
+      }
+    };
+    luciole::SourceEstimate measured = initial;
+    const auto publish = [&meter, &token, &pause](const luciole::SourceEstimate& value) {
+      // Park inside the scan too: the walker reports a snapshot every 64 items.
+      luciole::transfer::waitIfPaused(pause, token);
+      meter.expectedBytes.store(value.bytes);
+      meter.expectedFiles.store(value.files);
+      meter.totalsPartial.store(value.partial);
+    };
+    if (measured.bytes > 0 || measured.files > 0) {
+      publish(measured);
+    }
+    for (const auto& source : sources) {
+      luciole::transfer::waitIfPaused(pause, token);
+      if (token.cancelled()) {
+        measured.partial = true;
+        break;
+      }
+      const bool native = source.isNative();
+      // Phones and cameras list without a time bound, so they neither spend nor wait on the network budget.
+      const bool device = !native && luciole::transferDeviceSource(source);
+      if (!native && !device && networkRemaining <= std::chrono::microseconds(0)) {
+        // Only skip exhausted remote sources; later local sources still contribute exact totals.
+        measured.partial = true;
+        continue;
+      }
+      if (native
+          && networkRemaining <= std::chrono::microseconds(0)
+          && nativeProbeRemaining <= std::chrono::microseconds(0)) {
+        measured.partial = true;
+        continue;
+      }
+      const auto budget = toBudgetMs(networkRemaining);
+      const auto startedAt = Clock::now();
+      const auto finished = measured;
+      const auto one = luciole::estimateSource(
+          source, token,
+          [&publish, &finished](const auto& value) {
+            auto running = finished;
+            addBytes(running.bytes, value.bytes, running.partial);
+            running.files += value.files;
+            running.partial |= value.partial;
+            publish(running);
+          },
+          {.networkBudget = budget, .regularFilesOnly = regularFilesOnly}
+      );
+      const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - startedAt);
+      if ((!native && !device) || one.network) {
+        chargeBudget(elapsed, native);
+      } else if (native) {
+        // Charge native lstat/open/fstatfs probe time so slow kernel network mounts cannot spend the
+        // full budget repeatedly across individual files while fast local trees keep the full budget.
+        chargeBudget(one.probeDuration, true);
+      }
+      addBytes(measured.bytes, one.bytes, measured.partial);
+      measured.files += one.files;
+      measured.partial |= one.partial;
+      publish(measured);
+    }
+    meter.expectedBytes.store(measured.bytes);
+    meter.expectedFiles.store(measured.files);
+    meter.totalsPartial.store(measured.partial);
+    meter.estimating.store(false);
+    // Avoid advertising a bogus 0-byte / 0-file denominator if every network scan timed out empty.
+    if (!measured.partial || measured.bytes > 0 || measured.files > 0) {
+      meter.totalsKnown.store(true);
+    }
+  }
+  void noteCurrentName(Meter& meter, const std::string& name) {
+    meter.currentName.store(std::make_shared<const std::string>(name));
+  }
+  // Names the source the worker is about to process.
+  void noteCurrent(Meter& meter, const luciole::Location& location) {
+    noteCurrentName(meter, location.displayName().value_or(std::string{}));
+  }
+
+  std::vector<luciole::TransferResult> runFirst(Job& job, Work& work, Meter& meter) {
     using luciole::TransferOutcome;
     const auto& request = job.request;
     std::vector<luciole::TransferResult> outcomes;
@@ -311,9 +585,7 @@ namespace {
     try {
       const auto path = request.destination.nativePath();
       if (!path) {
-        luciole::throwFileError(
-            luciole::FileErrorKind::Unsupported, "Transfers to remote folders are not supported yet."
-        );
+        luciole::throwFileError(luciole::FileErrorKind::Unsupported, i18n::tr("transfer.service.remote-destination"));
       }
       auto destination = opened(::open(path->c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
       auto binding =
@@ -325,16 +597,12 @@ namespace {
           work.check();
           const auto sourcePath = location.nativePath();
           if (!sourcePath) {
-            luciole::throwFileError(
-                luciole::FileErrorKind::Unsupported, "Transfers from remote locations are not supported yet."
-            );
+            luciole::throwFileError(luciole::FileErrorKind::Unsupported, i18n::tr("transfer.service.remote-source"));
           }
           const std::filesystem::path source(*sourcePath);
           const auto name = source.filename().native();
           if (name.empty() || name == "." || name == "..") {
-            luciole::throwFileError(
-                luciole::FileErrorKind::InvalidArgument, "The filesystem root cannot be transferred."
-            );
+            luciole::throwFileError(luciole::FileErrorKind::InvalidArgument, i18n::tr("transfer.service.root-source"));
           }
           auto parent = opened(::open(source.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
           const auto metadata = info(parent.get(), name);
@@ -345,11 +613,11 @@ namespace {
         } catch (const TransferCancelled&) {
           outcomes[index] = {location, TransferOutcome::Cancelled, cancelledError()};
           processed[index] = true;
-          completed.fetch_add(1);
+          meter.completed.fetch_add(1);
         } catch (const std::exception&) {
           outcomes[index] = {location, TransferOutcome::Failed, luciole::currentFileError()};
           processed[index] = true;
-          completed.fetch_add(1);
+          meter.completed.fetch_add(1);
         }
       }
       std::set<std::pair<dev_t, ino_t>> selectedDirectories;
@@ -372,7 +640,9 @@ namespace {
           for (std::size_t depth = 0; !included[i] && !selectedDirectories.empty(); ++depth) {
             work.check();
             if (depth >= 65536) {
-              luciole::throwFileError(luciole::FileErrorKind::Unsupported, "The folder ancestry is too deep.");
+              luciole::throwFileError(
+                  luciole::FileErrorKind::Unsupported, i18n::tr("transfer.service.ancestry-too-deep")
+              );
             }
             const auto here = luciole::statFd(current.get());
             if (selectedDirectories.contains({here.st_dev, here.st_ino})) {
@@ -388,22 +658,61 @@ namespace {
         } catch (const TransferCancelled&) {
           outcomes[source.index] = {source.location, TransferOutcome::Cancelled, cancelledError()};
           processed[source.index] = true;
-          completed.fetch_add(1);
+          meter.completed.fetch_add(1);
         } catch (const std::exception&) {
           outcomes[source.index] = {source.location, TransferOutcome::Failed, luciole::currentFileError()};
           processed[source.index] = true;
-          completed.fetch_add(1);
+          meter.completed.fetch_add(1);
         }
         source.parent = luciole::Fd{};
       }
 
       guardCopiedMoves(work, sources, included, processed, binding->location);
 
+      std::set<std::size_t> predictedRenames;
+      if (meter.estimating.load()) {
+        luciole::SourceEstimate initial;
+        std::vector<luciole::Location> dirsToMeasure;
+        std::map<std::string, bool> parentSameMount;
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+          const auto& source = sources[i];
+          if (processed[source.index] || included[i]) {
+            continue;
+          }
+          if (sameMountRename(source, binding->metadata, destination.get(), request.action, parentSameMount)) {
+            predictedRenames.insert(source.index);
+            continue;
+          }
+          if (S_ISDIR(source.metadata.st_mode)) {
+            dirsToMeasure.push_back(source.location);
+          } else {
+            ++initial.files;
+            if (S_ISREG(source.metadata.st_mode) && source.metadata.st_size >= 0) {
+              addBytes(initial.bytes, static_cast<std::uint64_t>(source.metadata.st_size), initial.partial);
+            } else if (!S_ISLNK(source.metadata.st_mode)) {
+              initial.partial = true;
+            }
+          }
+        }
+        measureSources(meter, dirsToMeasure, work.token, work.pause, initial);
+      }
+
       for (std::size_t i = 0; i < sources.size(); ++i) {
         auto& source = sources[i];
         if (processed[source.index]) {
           continue;
         }
+        noteCurrent(meter, source.location);
+        // Only invalidate exact totals when a source that was excluded as a predicted same-mount rename
+        // falls back to copying (not when an already-measured cross-mount source gets its expected EXDEV).
+        work.onRenameFallback = predictedRenames.contains(source.index) ? std::function<void()>([&meter] {
+          if (meter.expectedBytes.load() > 0 || meter.expectedFiles.load() > 0) {
+            meter.totalsPartial.store(true);
+          } else {
+            meter.totalsKnown.store(false);
+          }
+        })
+                                                                        : std::function<void()>{};
         try {
           if (included[i]) {
             outcomes[source.index].outcome = TransferOutcome::Skipped;
@@ -418,11 +727,14 @@ namespace {
         } catch (const std::exception&) {
           outcomes[source.index].error = luciole::currentFileError();
         }
+        work.onRenameFallback = {};
         source.parent = luciole::Fd{};
         processed[source.index] = true;
-        completed.fetch_add(1);
+        meter.completed.fetch_add(1);
       }
+      meter.currentName.store(nullptr);
     } catch (const std::exception&) {
+      meter.estimating.store(false);
       const auto error = luciole::currentFileError();
       for (std::size_t i = 0; i < outcomes.size(); ++i) {
         if (!processed[i]) {
@@ -431,7 +743,7 @@ namespace {
       }
     }
     finishTransfers(job, work, outcomes);
-    completed.store(outcomes.size());
+    meter.completed.store(outcomes.size());
     return outcomes;
   }
 } // namespace
@@ -446,6 +758,14 @@ luciole::TransferService::TransferService(transfer::WritebackOps ops) : Transfer
   m_state->writeback = std::move(ops);
 }
 luciole::TransferFlush luciole::TransferService::flushPhase() const { return m_state->flush.load(); }
+
+std::optional<std::chrono::milliseconds> luciole::TransferService::elapsed() const {
+  // A transfer loaded from history never ran here, so it has no measured duration.
+  if (!m_state->startedAt || !m_state->finishedAt) {
+    return {};
+  }
+  return std::chrono::duration_cast<std::chrono::milliseconds>(*m_state->finishedAt - *m_state->startedAt);
+}
 luciole::TransferService::~TransferService() {
   m_state->changed = {};
   shutdown();
@@ -455,8 +775,39 @@ void luciole::TransferService::setChangedCallback(std::function<void()> callback
 }
 bool luciole::TransferService::busy() const { return m_state->active; }
 std::size_t luciole::TransferService::total() const { return m_state->total; }
-std::size_t luciole::TransferService::completed() const { return m_state->completed.load(); }
+std::size_t luciole::TransferService::completed() const { return m_state->meter.completed.load(); }
 std::uint64_t luciole::TransferService::bytes() const { return m_state->bytes.load(); }
+luciole::TransferProgress luciole::TransferService::progress() const {
+  State& state = *m_state;
+  TransferProgress out;
+  out.bytes = state.bytes.load();
+  out.total = state.total;
+  out.completed = std::min(state.meter.completed.load(), out.total);
+  out.estimating = state.meter.estimating.load();
+  out.partial = state.meter.totalsPartial.load();
+  const bool scanning = state.meter.estimating.load();
+  if (scanning || state.meter.totalsKnown.load()) {
+    // A running scan publishes its totals as a growing lower bound the row can show.
+    out.bytesTotal = state.meter.expectedBytes.load();
+    out.filesTotal = state.meter.expectedFiles.load();
+    const auto done = state.meter.filesDone.load();
+    // Keep the real completed count when totals are partial lower bounds so the numerator never freezes.
+    out.files = (out.partial || scanning) ? done : std::min(done, *out.filesTotal);
+    if (scanning) {
+      out.partial = true;
+    }
+  }
+  if (const auto name = state.meter.currentName.load()) {
+    out.current = *name;
+  }
+  // Only a running job has a rate and stops at completion.
+  if (state.active) {
+    const auto reading = state.rate.sample(out.bytes);
+    out.bytesPerSecond = reading.live;
+    out.etaBytesPerSecond = reading.smoothed;
+  }
+  return out;
+}
 luciole::TransferAction luciole::TransferService::action() const { return m_state->action; }
 const std::vector<luciole::TransferResult>& luciole::TransferService::results() const { return m_state->results; }
 void luciole::TransferService::cancel() {
@@ -465,9 +816,28 @@ void luciole::TransferService::cancel() {
   }
   shutdown();
 }
+bool luciole::TransferService::canPause() const {
+  // Provider, link and replay paths have no pause checkpoints; a flush runs to its end once started.
+  return m_state->active
+      && m_state->pauseCapable
+      && m_state->flush.load() == TransferFlush::None
+      && !m_state->gate.pending();
+}
+void luciole::TransferService::pause() {
+  if (canPause()) {
+    m_state->pause->paused.store(true);
+  }
+}
+void luciole::TransferService::resume() {
+  if (m_state->pause->paused.exchange(false)) {
+    luciole::transfer::wakePaused(m_state->pause);
+  }
+}
+bool luciole::TransferService::paused() const { return m_state->active && m_state->pause->paused.load(); }
 void luciole::TransferService::shutdown() {
   m_state->token.cancel();
   m_state->gate.wake();
+  luciole::transfer::wakePaused(m_state->pause);
 }
 std::optional<luciole::TransferConflict> luciole::TransferService::conflict() const { return m_state->gate.pending(); }
 bool luciole::TransferService::resolve(std::uint64_t id, TransferConflictChoice choice, bool applyToAll) {
@@ -482,6 +852,7 @@ bool luciole::TransferService::resolve(std::uint64_t id, TransferConflictChoice 
     }
     if (choice == TransferConflictChoice::Cancel) {
       token.cancel();
+      luciole::transfer::wakePaused(m_state->pause);
     }
     return true;
   });
@@ -561,7 +932,7 @@ namespace {
   Fd copyHistoryParent(const Location& destination) {
     const auto root = destination.nativePath();
     if (!root) {
-      throwFileError(FileErrorKind::Unsupported, "Copy history requires a native destination.");
+      throwFileError(FileErrorKind::Unsupported, i18n::tr("transfer.service.copy-non-native"));
     }
     return checkedFd(::open(root->c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
   }
@@ -625,9 +996,10 @@ namespace {
         for (const auto& path : item.effect->retainForRecovery()) {
           auto& result = outcomes.at(item.source);
           if (!result.error) {
-            result.error = luciole::FileError{luciole::FileErrorKind::Other, "Move history is unavailable."};
+            result.error =
+                luciole::FileError{luciole::FileErrorKind::Other, i18n::tr("transfer.service.move-history-missing")};
           }
-          result.error->message += " Inspect retained item: " + path.uri();
+          result.error->message += " " + i18n::tr("transfer.service.inspect-retained", "path", path.uri());
         }
       }
     }
@@ -667,7 +1039,7 @@ namespace {
       // Only empty containers are retained, outside the original selected tree on its own filesystem.
       const auto parent = sources.at(source.index).parent();
       if (!parent || !parent->isNative()) {
-        throwFileError(FileErrorKind::Unsupported, "Merge-container history requires a native source parent.");
+        throwFileError(FileErrorKind::Unsupported, i18n::tr("transfer.service.merge-non-native"));
       }
       auto held = checkedFd(::open(parent->nativePath()->c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
       auto retained = std::make_shared<MoveHistoryRoot>(*parent, std::move(held));
@@ -678,7 +1050,7 @@ namespace {
       if (!root) {
         const auto path = destination.nativePath();
         if (!path) {
-          throwFileError(FileErrorKind::Unsupported, "Move history requires a native destination.");
+          throwFileError(FileErrorKind::Unsupported, i18n::tr("transfer.service.move-non-native"));
         }
         root = std::make_shared<MoveHistoryRoot>(
             destination, checkedFd(::open(path->c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC))
@@ -949,7 +1321,8 @@ namespace {
   }
   template <typename T>
   void retainHistoryRecovery(
-      const std::vector<T>& items, std::vector<TransferResult>& outcomes, const char* fallback, const char* suffix
+      const std::vector<T>& items, std::vector<TransferResult>& outcomes, const std::string& fallback,
+      std::string_view suffixKey
   ) {
     for (const auto& item : items) {
       for (const auto& location : item.effect->retainForRecovery()) {
@@ -958,11 +1331,12 @@ namespace {
           if (!result.error) {
             result.error = FileError{.kind = FileErrorKind::Other, .message = fallback};
           }
-          result.error->message += suffix + location.uri();
+          result.error->message += " " + i18n::tr(suffixKey, "path", location.uri());
         }
       }
     }
   }
+  constexpr std::string_view kRetainedItemKey = "transfer.service.item-retained";
 } // namespace
 
 bool luciole::TransferService::launch(TransferRequest request, bool retry) {
@@ -981,12 +1355,18 @@ bool luciole::TransferService::launch(TransferRequest request, bool retry) {
             conflictAsker(owner->gate, [owner] { State::notify(owner); }, token, allowMerge, policies)
         };
         work.writeback.ops = owner->writeback;
+        work.pause = owner->pause;
         work.writeback.phase = [owner](TransferFlush phase) {
           if (owner->flush.exchange(phase) != phase) {
             State::notify(owner);
           }
         };
         work.allowMerge = allowMerge;
+        // The copy threads report their own entries, so a folder copy counts files, not source roots.
+        work.nameObserver = [owner](const std::string& name) {
+          noteCurrentName(owner->meter, filenameDisplayText(name));
+        };
+        work.fileObserver = [owner] { owner->meter.filesDone.fetch_add(1); };
         auto revisions = std::make_shared<HistoryRevisions>();
         work.history = revisions;
         const bool administrator = job->request.destination.isAdmin()
@@ -1084,15 +1464,21 @@ bool luciole::TransferService::launch(TransferRequest request, bool retry) {
         }
         auto outcomes = remote
             ? job->provider->run(
-                  token, owner->bytes, owner->completed,
+                  token, owner->bytes, owner->meter.completed,
                   [&](TransferConflict conflict) {
                     const auto answer = owner->gate.ask(std::move(conflict), token, [owner] { State::notify(owner); });
                     return answer ? answer->choice : TransferConflictChoice::Cancel;
                   },
-                  &work, !retry && !administrator && !job->request.destination.isNative() && !operationHistory
+                  &work, !retry && !administrator && keepsProviderHistory(job->request) && !operationHistory,
+                  // Provider transfers offer no pause, so their scan has nothing to park on.
+                  [owner, token](std::span<const Location> eligible) {
+                    measureSources(owner->meter, eligible, token, nullptr, {}, true);
+                  }
               )
-            : retry ? retryJob(*job, work, owner->completed)
-                    : runFirst(*job, work, owner->completed);
+            : retry ? retryJob(*job, work, owner->meter)
+                    : runFirst(*job, work, owner->meter);
+        owner->meter.estimating.store(false);
+        owner->meter.currentName.store(nullptr);
         job->changedLinks = std::move(work.changedLinks);
         job->mergedItems = work.mergedItems;
         std::shared_ptr<const MoveReceipt> receipt;
@@ -1129,14 +1515,9 @@ bool luciole::TransferService::launch(TransferRequest request, bool retry) {
           receipt = job->provider->takeMoveReceipt(token);
         }
         if (!receipt && (moveCaptureChanged || !movesComplete)) {
-          retainHistoryRecovery(
-              moveHistory.preparedMoves, outcomes, "Undo is unavailable for this incomplete move.",
-              " Retained item for inspection: "
-          );
-          retainHistoryRecovery(
-              moveHistory.retainedFolders, outcomes, "Undo is unavailable for this incomplete move.",
-              " Retained item for inspection: "
-          );
+          const auto incomplete = i18n::tr("transfer.service.undo-incomplete-move");
+          retainHistoryRecovery(moveHistory.preparedMoves, outcomes, incomplete, kRetainedItemKey);
+          retainHistoryRecovery(moveHistory.retainedFolders, outcomes, incomplete, kRetainedItemKey);
         }
         const auto copied = completedCopies(*job, outcomes);
         bool captureChanged = checkpointFailed;
@@ -1153,8 +1534,8 @@ bool luciole::TransferService::launch(TransferRequest request, bool retry) {
         }
         if (!copyReceipt && (captureChanged || !copied)) {
           retainHistoryRecovery(
-              preparedCopies, outcomes, "Undo is unavailable for this incomplete operation.",
-              " Previous destination retained for inspection: "
+              preparedCopies, outcomes, i18n::tr("transfer.service.undo-incomplete"),
+              "transfer.service.previous-retained"
           );
         }
         job->outcomes = outcomes;
@@ -1188,6 +1569,7 @@ bool luciole::TransferService::launch(TransferRequest request, bool retry) {
           owner->job.reset();
         }
         owner->flush = TransferFlush::None;
+        owner->finishedAt = std::chrono::steady_clock::now();
         owner->active = false;
         const auto callback = owner->changed;
         if (callback) {
@@ -1207,10 +1589,11 @@ bool luciole::TransferService::replay(const std::shared_ptr<const MoveReceipt>& 
     return false;
   }
   m_state->active = true;
+  m_state->pauseCapable = false;
   m_state->action = TransferAction::Move;
   m_state->total = receipt->size();
-  m_state->completed.store(0);
   m_state->bytes.store(0);
+  m_state->resetProgress(false);
   m_state->token = CancelToken{};
   m_state->results.clear();
   m_state->report.clear();
@@ -1221,7 +1604,7 @@ bool luciole::TransferService::replay(const std::shared_ptr<const MoveReceipt>& 
   m_state->job.reset();
   ++m_state->jobId;
   runJob<MoveReplayResult>(
-      [owner = m_state, receipt, token = m_state->token] { return receipt->reverse(token, owner->completed); },
+      [owner = m_state, receipt, token = m_state->token] { return receipt->reverse(token, owner->meter.completed); },
       [owner = m_state, receipt](JobResult<MoveReplayResult>&& result) {
         if (result) {
           owner->results = std::move(result->results);
@@ -1251,10 +1634,11 @@ bool luciole::TransferService::replayCopy(const std::shared_ptr<const CopyReceip
     return false;
   }
   m_state->active = true;
+  m_state->pauseCapable = false;
   m_state->action = receipt->action();
   m_state->total = receipt->size();
-  m_state->completed.store(0);
   m_state->bytes.store(0);
+  m_state->resetProgress(false);
   m_state->token = CancelToken{};
   m_state->results.clear();
   m_state->report.clear();
@@ -1265,7 +1649,7 @@ bool luciole::TransferService::replayCopy(const std::shared_ptr<const CopyReceip
   m_state->job.reset();
   ++m_state->jobId;
   runJob<CopyReplayResult>(
-      [owner = m_state, receipt, token = m_state->token] { return receipt->reverse(token, owner->completed); },
+      [owner = m_state, receipt, token = m_state->token] { return receipt->reverse(token, owner->meter.completed); },
       [owner = m_state, receipt](JobResult<CopyReplayResult>&& result) {
         if (result) {
           owner->results = std::move(result->results);
@@ -1295,7 +1679,7 @@ std::vector<luciole::TransferResult> luciole::runHistoryTransfer(
     const CancelToken& token, std::atomic<std::uint64_t>& bytes
 ) {
   if (!destination.parent() || !destination.basename()) {
-    throwFileError(FileErrorKind::InvalidArgument, "History requires an exact destination item name.");
+    throwFileError(FileErrorKind::InvalidArgument, i18n::tr("transfer.service.history-name-inexact"));
   }
   if (action == TransferAction::Link) {
     return history.replayLink(source, destination);
@@ -1306,7 +1690,7 @@ std::vector<luciole::TransferResult> luciole::runHistoryTransfer(
     if (history.owns(target)) {
       return TransferConflictChoice::Replace;
     }
-    throwFileError(FileErrorKind::Exists, "The history destination name is occupied: " + target.uri());
+    throwFileError(FileErrorKind::Exists, i18n::tr("transfer.service.history-name-occupied", "path", target.uri()));
   };
   transfer::Work work(
       token, bytes,
@@ -1319,13 +1703,13 @@ std::vector<luciole::TransferResult> luciole::runHistoryTransfer(
   work.revisionObserver = [&history](const struct stat& value, bool removed) { history.observed(value, removed); };
   work.operationHistory = &history;
   work.exactTarget = destination;
-  std::atomic<std::size_t> completed{0};
+  Meter meter;
   if (!source.isNative() || !destination.isNative()) {
     ProviderTransfer provider(job.request, destination);
     return provider.run(
-        token, bytes, completed, [&](const TransferConflict& conflict) { return choose(conflict.destination); }, &work,
-        false
+        token, bytes, meter.completed, [&](const TransferConflict& conflict) { return choose(conflict.destination); },
+        &work, false
     );
   }
-  return runFirst(job, work, completed);
+  return runFirst(job, work, meter);
 }

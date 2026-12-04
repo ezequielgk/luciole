@@ -10,6 +10,7 @@
 #include "browser/tab_workspace.h"
 #include "config/state_store.h"
 #include "core/timer_manager.h"
+#include "fs/recent_files.h"
 #include "thumbnails/thumbnail_service.h"
 #include "ui/palette.h"
 
@@ -34,6 +35,9 @@ class WorkspaceApplication {
     Flex* strip = nullptr;
     ScrollView* tabScroll = nullptr;
     Button* newTabButton = nullptr;
+    // The leading spacer mirrors the trailing buttons, so the tabs center on the window.
+    Box* stripLead = nullptr;
+    Flex* stripActions = nullptr;
     Button* splitButton = nullptr;
     InputArea* divider = nullptr;
     InputArea* previewDivider = nullptr;
@@ -72,6 +76,7 @@ class WorkspaceApplication {
     bool decorated = false;
     bool stripVisible = true;
     bool tabsHidden = false;
+    bool centerTabs = false;
     float pointerX = 0, pointerY = 0;
     float resizeStart = 0.5F;
     std::optional<int> previewDragWidth;
@@ -186,6 +191,7 @@ private:
   luciole::PinService m_pins;
   // Declared before m_pages, which read it.
   luciole::FolderViewService m_folderViews;
+  luciole::RecentFiles m_recentFiles;
   std::vector<luciole::SavedWindow> m_savedWindows;
   std::optional<std::vector<luciole::SavedWindow>> m_pendingWindows;
   luciole::DriveMonitor m_drives;

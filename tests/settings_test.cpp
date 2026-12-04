@@ -9,6 +9,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <print>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -125,6 +126,22 @@ namespace {
     fixture.write("config.toml", "[browser]\nswitch_to_new_tab = true\n");
     TEST_CHECK(restored.reload() && restored.settings().browser.switchToNewTab);
   }
+  void testAlwaysShowFullPathPreference() {
+    Fixture fixture;
+    luciole::ConfigService service(fixture.paths());
+    TEST_CHECK(service.reload() && !service.settings().browser.alwaysShowFullPath);
+    fixture.write("config.toml", "[browser]\nalways_show_full_path = true\n");
+    TEST_CHECK(service.reload() && service.settings().browser.alwaysShowFullPath);
+    const std::array off{luciole::OverrideEdit{luciole::BrowserPreference::AlwaysShowFullPath, false}};
+    TEST_CHECK(service.saveOverrides(off) == luciole::AtomicWriteState::Durable);
+    luciole::ConfigService restored(fixture.paths());
+    TEST_CHECK(restored.reload() && !restored.settings().browser.alwaysShowFullPath);
+    const std::array reset{luciole::OverrideEdit{luciole::BrowserPreference::AlwaysShowFullPath, std::nullopt}};
+    TEST_CHECK(restored.saveOverrides(reset) == luciole::AtomicWriteState::Durable);
+    TEST_CHECK(restored.reload() && restored.settings().browser.alwaysShowFullPath);
+    fixture.write("config.toml", "[browser]\nalways_show_full_path = 'true'\n");
+    TEST_CHECK(!restored.reload() && restored.settings().browser.alwaysShowFullPath);
+  }
   void testSingleClickLocationEditPreference() {
     Fixture fixture;
     luciole::ConfigService service(fixture.paths());
@@ -160,6 +177,24 @@ namespace {
     TEST_CHECK(!restored.reload() && !restored.settings().browser.confirmPermanentDeletion);
     fixture.write("config.toml", "[browser]\nconfirm_permanent_deletion = true\n");
     TEST_CHECK(restored.reload() && restored.settings().browser.confirmPermanentDeletion);
+  }
+  void testDriveRemovalConfirmationPreference() {
+    Fixture fixture;
+    luciole::ConfigService service(fixture.paths());
+    TEST_CHECK(service.reload() && service.settings().browser.confirmDriveRemoval);
+    fixture.write("config.toml", "[browser]\nconfirm_drive_removal = false\n");
+    TEST_CHECK(service.reload() && !service.settings().browser.confirmDriveRemoval);
+    const std::array on{luciole::OverrideEdit{luciole::BrowserPreference::ConfirmDriveRemoval, true}};
+    TEST_CHECK(service.saveOverrides(on) == luciole::AtomicWriteState::Durable);
+    luciole::ConfigService restored(fixture.paths());
+    TEST_CHECK(restored.reload() && restored.settings().browser.confirmDriveRemoval);
+    const std::array reset{luciole::OverrideEdit{luciole::BrowserPreference::ConfirmDriveRemoval, std::nullopt}};
+    TEST_CHECK(restored.saveOverrides(reset) == luciole::AtomicWriteState::Durable);
+    TEST_CHECK(restored.reload() && !restored.settings().browser.confirmDriveRemoval);
+    fixture.write("config.toml", "[browser]\nconfirm_drive_removal = 'false'\n");
+    TEST_CHECK(!restored.reload() && !restored.settings().browser.confirmDriveRemoval);
+    fixture.write("config.toml", "[browser]\nconfirm_drive_removal = true\n");
+    TEST_CHECK(restored.reload() && restored.settings().browser.confirmDriveRemoval);
   }
   void testPermanentDeletionMenuPreference() {
     Fixture fixture;
@@ -261,6 +296,69 @@ namespace {
     }
     fixture.write("config.toml", "[browser]\nfilename_truncation = 'middle'\n");
     TEST_CHECK(restarted.reload() && restarted.settings().browser.presentation.filenameTruncation == Mode::Middle);
+  }
+
+  void testDateTimeFormat() {
+    using Date = luciole::DateFormat;
+    using Time = luciole::TimeFormat;
+    using State = luciole::AtomicWriteState;
+    const auto dateKey = luciole::BrowserPreference::DateFormat;
+    const auto timeKey = luciole::BrowserPreference::TimeFormat;
+    Fixture fixture;
+    luciole::ConfigService settings(fixture.paths());
+    TEST_CHECK(
+        settings.reload()
+        && settings.settings().browser.presentation.dateFormat == Date::Iso
+        && settings.settings().browser.presentation.timeFormat == Time::Hour24
+    );
+    fixture.write("config.toml", "[browser]\ndate_format = 'relative'\ntime_format = '12h'\n");
+    TEST_CHECK(
+        settings.reload()
+        && settings.settings().browser.presentation.dateFormat == Date::Relative
+        && settings.settings().browser.presentation.timeFormat == Time::Hour12
+    );
+    const std::array overrides{
+        luciole::OverrideEdit{dateKey, Date::Friendly}, luciole::OverrideEdit{timeKey, Time::Hour24}
+    };
+    TEST_CHECK(settings.saveOverrides(overrides) == State::Durable);
+    luciole::ConfigService restarted(fixture.paths());
+    TEST_CHECK(
+        restarted.reload()
+        && restarted.settings().browser.presentation.dateFormat == Date::Friendly
+        && restarted.settings().browser.presentation.timeFormat == Time::Hour24
+    );
+    const auto saved = read(fixture.paths().overrides);
+    TEST_CHECK(saved.contains("date_format = \"friendly\"") && saved.contains("time_format = \"24h\""));
+    const std::array invalidDate{luciole::OverrideEdit{dateKey, static_cast<Date>(255)}};
+    TEST_CHECK(restarted.saveOverrides(invalidDate) == State::NotCommitted && read(fixture.paths().overrides) == saved);
+    const std::array invalidTime{luciole::OverrideEdit{timeKey, static_cast<Time>(255)}};
+    TEST_CHECK(restarted.saveOverrides(invalidTime) == State::NotCommitted && read(fixture.paths().overrides) == saved);
+    const std::array reset{luciole::OverrideEdit{dateKey, std::nullopt}, luciole::OverrideEdit{timeKey, std::nullopt}};
+    TEST_CHECK(restarted.saveOverrides(reset) == State::Durable);
+    TEST_CHECK(
+        restarted.settings().browser.presentation.dateFormat == Date::Relative
+        && restarted.settings().browser.presentation.timeFormat == Time::Hour12
+    );
+    TEST_CHECK(
+        !read(fixture.paths().overrides).contains("date_format")
+        && !read(fixture.paths().overrides).contains("time_format")
+    );
+    for (const auto* value : {"'short'", "'ISO'", "true", "1", "[]"}) {
+      fixture.write("config.toml", std::format("[browser]\ndate_format = {}\n", value));
+      TEST_CHECK(!luciole::validateConfigFile(fixture.paths().base).empty());
+      TEST_CHECK(!restarted.reload() && restarted.settings().browser.presentation.dateFormat == Date::Relative);
+    }
+    for (const auto* value : {"'12'", "'24H'", "true", "12", "[]"}) {
+      fixture.write("config.toml", std::format("[browser]\ntime_format = {}\n", value));
+      TEST_CHECK(!luciole::validateConfigFile(fixture.paths().base).empty());
+      TEST_CHECK(!restarted.reload() && restarted.settings().browser.presentation.timeFormat == Time::Hour12);
+    }
+    fixture.write("config.toml", "[browser]\ndate_format = 'iso'\ntime_format = '24h'\n");
+    TEST_CHECK(
+        restarted.reload()
+        && restarted.settings().browser.presentation.dateFormat == Date::Iso
+        && restarted.settings().browser.presentation.timeFormat == Time::Hour24
+    );
   }
 
   void testDropAction() {
@@ -398,6 +496,43 @@ namespace {
     );
     fixture.write("config.toml", "[browser]\nmiller_show_parents = 'true'\n");
     TEST_CHECK(!luciole::validateConfigFile(fixture.paths().base).empty());
+  }
+
+  void testGrouping() {
+    using P = luciole::BrowserPreference;
+    using G = luciole::Grouping;
+    Fixture fixture;
+    luciole::ConfigService config(fixture.paths());
+    TEST_CHECK(config.reload() && config.settings().browser.sort.grouping == G::None);
+    for (const auto group : {G::Type, G::Modified, G::None}) {
+      fixture.write(
+          "config.toml", "[browser]\ngroup_by='" + std::string(luciole::groupingName(group)) + "'\nsort_by='size'\n"
+      );
+      TEST_CHECK(config.reload() && config.settings().browser.sort.grouping == group);
+      TEST_CHECK(config.settings().browser.sort.field == luciole::SortField::Size);
+    }
+    fixture.write("config.toml", "[browser]\ngroup_by='type'\n");
+    TEST_CHECK(config.reload());
+    for (const auto* invalid : {"true", "42", "'size'", "'date'", "'TYPE'"}) {
+      fixture.write("config.toml", std::string("[browser]\ngroup_by=") + invalid + "\n");
+      TEST_CHECK(!config.reload() && config.settings().browser.sort.grouping == G::Type);
+    }
+    fixture.write("config.toml", "[browser]\ngroup_by='type'\n");
+    TEST_CHECK(config.reload());
+    const std::array edit{luciole::OverrideEdit{P::GroupBy, G::Modified}};
+    TEST_CHECK(config.saveOverrides(edit) == luciole::AtomicWriteState::Durable);
+    TEST_CHECK(luciole::loadSettings(fixture.paths())->browser.sort.grouping == G::Modified);
+    const std::array reset{luciole::OverrideEdit{P::GroupBy, std::nullopt}};
+    TEST_CHECK(config.saveOverrides(reset) == luciole::AtomicWriteState::Durable);
+    TEST_CHECK(config.settings().browser.sort.grouping == G::Type);
+  }
+
+  void testCenterTabs() {
+    Fixture fixture;
+    luciole::ConfigService settings(fixture.paths());
+    TEST_CHECK(settings.reload() && !settings.settings().browser.centerTabs);
+    fixture.write("config.toml", "[browser]\ncenter_tabs = true\n");
+    TEST_CHECK(settings.reload() && settings.settings().browser.centerTabs);
   }
 
   void testSchemaAndDiagnostics() {
@@ -674,6 +809,56 @@ namespace {
     }
   }
 
+  void testFolderSizeLimit() {
+    Fixture fixture;
+    fixture.write("config.toml", "");
+    const auto defaults = luciole::loadSettings(fixture.paths());
+    TEST_CHECK(defaults && defaults->browser.folderSizeLimit == 1000000);
+    for (const int limit : luciole::kFolderSizeLimits) {
+      fixture.write("config.toml", "[browser]\nfolder_size_limit = " + std::to_string(limit) + "\n");
+      const auto loaded = luciole::loadSettings(fixture.paths());
+      TEST_CHECK(loaded && loaded->browser.folderSizeLimit == limit);
+    }
+    for (const auto* value : {"-1", "1", "500000", "1000000.0", "true", "'0'"}) {
+      fixture.write("config.toml", std::string("[browser]\nfolder_size_limit = ") + value + "\n");
+      TEST_CHECK(!luciole::validateConfigFile(fixture.paths().base).empty());
+    }
+    fixture.write("config.toml", "");
+    luciole::ConfigService config(fixture.paths());
+    TEST_CHECK(config.reload());
+    const std::array unlimited{luciole::OverrideEdit{luciole::BrowserPreference::FolderSizeLimit, 0}};
+    TEST_CHECK(config.saveOverrides(unlimited) == luciole::AtomicWriteState::Durable);
+    const auto saved = luciole::loadSettings(fixture.paths());
+    TEST_CHECK(saved && saved->browser.folderSizeLimit == 0);
+    TEST_CHECK(luciole::folderSizeItemLimit(0) == std::numeric_limits<std::size_t>::max());
+    TEST_CHECK(luciole::folderSizeItemLimit(10000) == 10000);
+  }
+
+  void testDiskUsageLimit() {
+    Fixture fixture;
+    fixture.write("config.toml", "");
+    const auto defaults = luciole::loadSettings(fixture.paths());
+    TEST_CHECK(defaults && defaults->browser.diskUsageLimit == 2000000);
+    for (const int limit : luciole::kDiskUsageLimits) {
+      fixture.write("config.toml", "[browser]\ndisk_usage_limit = " + std::to_string(limit) + "\n");
+      const auto loaded = luciole::loadSettings(fixture.paths());
+      TEST_CHECK(loaded && loaded->browser.diskUsageLimit == limit);
+    }
+    for (const auto* value : {"-1", "1", "3000000", "2000000.0", "true", "'0'"}) {
+      fixture.write("config.toml", std::string("[browser]\ndisk_usage_limit = ") + value + "\n");
+      TEST_CHECK(!luciole::validateConfigFile(fixture.paths().base).empty());
+    }
+    fixture.write("config.toml", "");
+    luciole::ConfigService config(fixture.paths());
+    TEST_CHECK(config.reload());
+    const std::array unlimited{luciole::OverrideEdit{luciole::BrowserPreference::DiskUsageLimit, 0}};
+    TEST_CHECK(config.saveOverrides(unlimited) == luciole::AtomicWriteState::Durable);
+    const auto saved = luciole::loadSettings(fixture.paths());
+    TEST_CHECK(saved && saved->browser.diskUsageLimit == 0);
+    TEST_CHECK(luciole::diskUsageItemLimit(0) == std::numeric_limits<std::size_t>::max());
+    TEST_CHECK(luciole::diskUsageItemLimit(2000000) == 2000000);
+  }
+
   void testSidebarWidth() {
     using Preference = luciole::BrowserPreference;
     using State = luciole::AtomicWriteState;
@@ -738,7 +923,7 @@ namespace {
         == luciole::AtomicWriteState::Durable
     );
     TEST_CHECK(config.settings().browser.chooserShowPreview && config.settings().browser.showPreview);
-    // The picker's layout is separate too, and it has no Columns view.
+    // The picker's layout is separate too.
     TEST_CHECK(
         config.saveOverrides(std::array{luciole::OverrideEdit{P::ChooserViewMode, luciole::ViewMode::Grid}})
         == luciole::AtomicWriteState::Durable
@@ -748,6 +933,8 @@ namespace {
         && config.settings().browser.viewMode == luciole::ViewMode::List
     );
     fixture.write("config.toml", "[browser]\nchooser_view_mode = 'miller'\n");
+    TEST_CHECK(luciole::validateConfigFile(fixture.paths().base).empty());
+    fixture.write("config.toml", "[browser]\nchooser_view_mode = 'tree'\n");
     TEST_CHECK(!luciole::validateConfigFile(fixture.paths().base).empty());
     fixture.write("config.toml", "[browser]\nshow_preview = 'true'\n");
     TEST_CHECK(!luciole::validateConfigFile(fixture.paths().base).empty());
@@ -1189,7 +1376,7 @@ namespace {
     constexpr std::array preferences{P::NameColumnWidth,     P::TypeColumnWidth,     P::SizeColumnWidth,
                                      P::ModifiedColumnWidth, P::AccessedColumnWidth, P::CreatedColumnWidth,
                                      P::OwnerColumnWidth,    P::GroupColumnWidth,    P::PermissionsColumnWidth,
-                                     P::LocationColumnWidth};
+                                     P::LocationColumnWidth, P::ItemsColumnWidth};
     Fixture fixture;
     luciole::ConfigService config(fixture.paths());
     TEST_CHECK(config.reload() && config.settings().browser.columnWidths == luciole::kDefaultDetailsColumnWidths);
@@ -1248,8 +1435,8 @@ namespace {
 
   void testExtendedColumns() {
     using P = luciole::BrowserPreference;
-    const std::array keys{P::ShowAccessedColumn, P::ShowCreatedColumn,     P::ShowOwnerColumn,
-                          P::ShowGroupColumn,    P::ShowPermissionsColumn, P::ShowLocationColumn};
+    const std::array keys{P::ShowAccessedColumn,    P::ShowCreatedColumn,  P::ShowOwnerColumn, P::ShowGroupColumn,
+                          P::ShowPermissionsColumn, P::ShowLocationColumn, P::ShowItemsColumn};
     Fixture fixture;
     luciole::ConfigService config(fixture.paths());
     TEST_CHECK(config.reload());
@@ -1281,7 +1468,8 @@ namespace {
     TEST_CHECK(luciole::loadSettings(fixture.paths())->browser.columnOrder == order);
     for (const auto field :
          {luciole::SortField::Accessed, luciole::SortField::Created, luciole::SortField::Owner,
-          luciole::SortField::Group, luciole::SortField::Permissions, luciole::SortField::Location}) {
+          luciole::SortField::Group, luciole::SortField::Permissions, luciole::SortField::Location,
+          luciole::SortField::Items}) {
       const std::array sort{luciole::OverrideEdit{P::SortBy, field}};
       TEST_CHECK(config.saveOverrides(sort) == luciole::AtomicWriteState::Durable);
       TEST_CHECK(luciole::loadSettings(fixture.paths())->browser.sort.field == field);
@@ -1295,9 +1483,9 @@ namespace {
     Fixture fixture;
     luciole::ConfigService config(fixture.paths());
     TEST_CHECK(config.reload() && config.settings().browser.columnOrder == luciole::kDefaultDetailsColumnOrder);
-    const luciole::DetailsColumnOrder baseOrder{Column::Modified, Column::Type,        Column::Size,
-                                                Column::Accessed, Column::Created,     Column::Owner,
-                                                Column::Group,    Column::Permissions, Column::Location};
+    const luciole::DetailsColumnOrder baseOrder{Column::Modified, Column::Type,  Column::Size,  Column::Accessed,
+                                                Column::Created,  Column::Owner, Column::Group, Column::Permissions,
+                                                Column::Location, Column::Items};
     const std::string base = "[browser]\ncolumn_order = ['modified', 'type', 'size']\nshow_size_column = false\n";
     fixture.write("config.toml", base);
     fixture.write("settings.toml", "[browser]\ngrid_icon_size = 64\n");
@@ -1320,7 +1508,7 @@ namespace {
                  Preference::ColumnOrder,
                  luciole::DetailsColumnOrder{
                      Column::Type, Column::Type, Column::Size, Column::Accessed, Column::Created, Column::Owner,
-                     Column::Group, Column::Permissions, Column::Location
+                     Column::Group, Column::Permissions, Column::Location, Column::Items
                  }
              },
              luciole::OverrideEdit{
@@ -1450,6 +1638,13 @@ namespace {
     std::filesystem::remove(fixture.paths().overrides);
     std::filesystem::create_symlink(baseTarget, fixture.paths().overrides);
     TEST_CHECK(second.saveOverrides(show) == State::NotCommitted && read(baseTarget) == baseContent);
+    // A writable symlinked settings.toml (dotfiles) is saved at its target and stays a link.
+    std::filesystem::remove(fixture.paths().overrides);
+    fixture.write("dotfiles-settings.toml", "");
+    const auto dotfile = fixture.directory / "dotfiles-settings.toml";
+    std::filesystem::create_symlink(dotfile, fixture.paths().overrides);
+    TEST_CHECK(second.saveOverrides(show) == State::Durable);
+    TEST_CHECK(std::filesystem::is_symlink(fixture.paths().overrides) && read(dotfile).contains("show_hidden = true"));
     std::filesystem::remove(fixture.paths().overrides);
     const std::array invalidEdits{luciole::OverrideEdit{Preference::SortBy, static_cast<luciole::SortField>(99)}};
     TEST_CHECK(
@@ -1839,16 +2034,21 @@ int main() {
     testSchemaAndDiagnostics();
     testPresentationSettings();
     testFilenameTruncation();
+    testDateTimeFormat();
     testDropAction();
     testBackupPreference();
     testNewTabPreference();
+    testAlwaysShowFullPathPreference();
     testSingleClickLocationEditPreference();
     testDeletionConfirmationPreference();
+    testDriveRemovalConfirmationPreference();
     testPermanentDeletionMenuPreference();
     testRestoreLastWindowPreference();
     testSingleWindowPreference();
     testMillerSettings();
     testMillerParents();
+    testCenterTabs();
+    testGrouping();
     testUnknownSettings();
     testLayersAndReload();
     testFilesAndLimits();
@@ -1856,6 +2056,8 @@ int main() {
     testBrowserDefaults();
     testGridIconSize();
     testRowIconSizes();
+    testFolderSizeLimit();
+    testDiskUsageLimit();
     testSidebarWidth();
     testSidebarVisibility();
     testNetworkVisibility();

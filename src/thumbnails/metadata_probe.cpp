@@ -3,6 +3,7 @@
 #include "fs/entry_access.h"
 #include "fs/gio_interop.h"
 #include "fs/posix_fd.h"
+#include "i18n/i18n.h"
 #include "imaging/image_limits.h"
 #include "thumbnails/provider_process.h"
 #include "thumbnails/thumbnail_store.h"
@@ -67,16 +68,16 @@ namespace {
     if (g_file_info_get_attribute_type(info, G_FILE_ATTRIBUTE_STANDARD_SYMLINK_TARGET)
         == G_FILE_ATTRIBUTE_TYPE_BYTE_STRING) {
       const luciole::GString target(g_filename_display_name(g_file_info_get_symlink_target(info)));
-      fields.push_back({"Link Target", target.get()});
+      fields.push_back({i18n::tr("properties.link.target"), target.get()});
     }
     std::error_code error;
     // Resolve the actual pathname before presenting it, preserving symlink/.. semantics.
     const auto resolved = std::filesystem::canonical(path, error);
     if (error) {
-      fields.push_back({"Target Status", luciole::errnoError(error.value()).message});
+      fields.push_back({i18n::tr("properties.link.target-status"), luciole::errnoError(error.value()).message});
     } else {
       const luciole::GString target(g_filename_display_name(resolved.c_str()));
-      fields.push_back({"Resolved Target", target.get()});
+      fields.push_back({i18n::tr("properties.link.resolved-target"), target.get()});
     }
     struct stat named{};
     if (g_cancellable_is_cancelled(cancel) || ::lstat(path.c_str(), &named) < 0 || !sameDescriptor(named, info)) {
@@ -84,26 +85,50 @@ namespace {
     }
     return fields;
   }
-  luciole::MetadataFields commonFields(GFileInfo* info) {
+  std::string formatTimestamp(GDateTime* date, luciole::TimeFormat timeFormat) {
+    const int hour24 = g_date_time_get_hour(date);
+    const int minute = g_date_time_get_minute(date);
+    std::string clock;
+    if (timeFormat == luciole::TimeFormat::Hour12) {
+      const int hour12 = hour24 % 12 == 0 ? 12 : hour24 % 12;
+      clock =
+          i18n::tr(hour24 >= 12 ? "view.time.pm" : "view.time.am", "time", std::format("{}:{:02d}", hour12, minute));
+    } else {
+      clock = std::format("{:02d}:{:02d}", hour24, minute);
+    }
+    return std::format(
+        "{:04d}-{:02d}-{:02d} {}", g_date_time_get_year(date), g_date_time_get_month(date),
+        g_date_time_get_day_of_month(date), clock
+    );
+  }
+  luciole::MetadataFields commonFields(GFileInfo* info, luciole::TimeFormat timeFormat) {
     luciole::MetadataFields fields;
-    for (const auto& [attribute, label] :
-         {std::pair{G_FILE_ATTRIBUTE_OWNER_USER, "Owner"}, std::pair{G_FILE_ATTRIBUTE_OWNER_GROUP, "Group"}}) {
+    struct Account {
+      const char* attribute;
+      const char* labelKey;
+      luciole::MetadataRole role;
+    };
+    for (const auto& [attribute, label, role] :
+         {Account{G_FILE_ATTRIBUTE_OWNER_USER, "common.owner", luciole::MetadataRole::Owner},
+          Account{G_FILE_ATTRIBUTE_OWNER_GROUP, "common.group", luciole::MetadataRole::Group}}) {
       if (g_file_info_get_attribute_type(info, attribute) == G_FILE_ATTRIBUTE_TYPE_STRING) {
         const char* text = g_file_info_get_attribute_string(info, attribute);
         if (text && *text) {
           const luciole::GString valid(g_utf8_make_valid(text, -1));
-          fields.push_back({label, valid.get(), false});
+          fields.push_back({i18n::tr(label), valid.get(), false, false, role});
         }
       }
     }
     if (g_file_info_get_attribute_type(info, G_FILE_ATTRIBUTE_UNIX_MODE) == G_FILE_ATTRIBUTE_TYPE_UINT32) {
       fields.push_back(
-          {"Permissions",
-           std::format("{:04o}", g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_UNIX_MODE) & 07777U), false}
+          {i18n::tr("common.permissions"),
+           std::format("{:04o}", g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_UNIX_MODE) & 07777U), false,
+           false, luciole::MetadataRole::Permissions}
       );
     }
     for (const auto& [attribute, label] :
-         {std::pair{G_FILE_ATTRIBUTE_TIME_CREATED, "Created"}, std::pair{G_FILE_ATTRIBUTE_TIME_ACCESS, "Accessed"}}) {
+         {std::pair{G_FILE_ATTRIBUTE_TIME_CREATED, "common.created"},
+          std::pair{G_FILE_ATTRIBUTE_TIME_ACCESS, "common.accessed"}}) {
       if (g_file_info_get_attribute_type(info, attribute) != G_FILE_ATTRIBUTE_TYPE_UINT64) {
         continue;
       }
@@ -113,8 +138,7 @@ namespace {
           &g_date_time_unref
       );
       if (date) {
-        const luciole::GString value(g_date_time_format(date.get(), "%Y-%m-%d %H:%M"));
-        fields.push_back({label, value.get(), false});
+        fields.push_back({i18n::tr(label), formatTimestamp(date.get(), timeFormat), false});
       }
     }
     return fields;
@@ -149,14 +173,18 @@ namespace {
     }
     luciole::MetadataFields fields;
     for (const auto& [key, label] :
-         {std::pair{"Name", std::string_view(type.get()) == "Application" ? "Application" : "Link name"},
-          std::pair{"Comment", "Description"}}) {
+         {std::pair{
+              "Name",
+              std::string_view(type.get()) == "Application" ? "properties.desktop-entry.application"
+                                                            : "properties.desktop-entry.link-name"
+          },
+          std::pair{"Comment", "properties.desktop-entry.description"}}) {
       const luciole::GString value(g_key_file_get_locale_string(file.get(), "Desktop Entry", key, nullptr, nullptr));
       if (value
           && *value
           && std::string_view(value.get()).size() <= 2048
           && g_utf8_validate(value.get(), -1, nullptr)) {
-        fields.push_back({label, value.get()});
+        fields.push_back({i18n::tr(label), value.get()});
       }
     }
     return fields;
@@ -183,14 +211,22 @@ namespace {
           || !g_utf8_validate(value.c_str(), -1, nullptr)) {
         return {};
       }
-      fields.push_back({label, value, row.value("preview", true)});
+      // The worker has no catalog; it sends label keys, and keys or bare numbers for these values.
+      std::string text = value;
+      if (label == "properties.image.orientation" || label == "properties.image.color") {
+        text = i18n::tr(value);
+      } else if (label == "properties.image.bit-depth") {
+        text = i18n::tr("properties.image.bit-depth-value", "value", value);
+      }
+      fields.push_back({i18n::tr(label), std::move(text), row.value("preview", true)});
     }
     return fields;
   }
 } // namespace
 
-luciole::MetadataFields
-luciole::probePreviewMetadata(const DirectoryEntry& entry, ThumbnailOptions options, GCancellable* cancel) {
+luciole::MetadataFields luciole::probePreviewMetadata(
+    const DirectoryEntry& entry, ThumbnailOptions options, GCancellable* cancel, TimeFormat timeFormat
+) {
   const auto location = entry.location();
   const auto path = location.nativePath();
   const std::string mime(entry.contentType.value_or(""));
@@ -213,7 +249,7 @@ luciole::probePreviewMetadata(const DirectoryEntry& entry, ThumbnailOptions opti
   if (!current || !matches(entry, current.get())) {
     return {};
   }
-  auto fields = commonFields(current.get());
+  auto fields = commonFields(current.get(), timeFormat);
   if (readIsSymlink(current.get())) {
     auto links = symbolicLinkFields(*path, current.get(), cancel);
     if (links.empty()) {

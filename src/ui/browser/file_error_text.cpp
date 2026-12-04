@@ -1,5 +1,7 @@
 #include "ui/browser/file_error_text.h"
 
+#include "i18n/i18n.h"
+
 std::string luciole::fileErrorText(const FileError& error) {
   if (!error.message.empty()) {
     return error.message;
@@ -7,43 +9,43 @@ std::string luciole::fileErrorText(const FileError& error) {
   using Kind = FileErrorKind;
   switch (error.kind) {
   case Kind::Missing:
-    return "The item is no longer available.";
+    return i18n::tr("errors.file.not-found");
   case Kind::Denied:
-    return "Permission denied.";
+    return i18n::tr("errors.file.permission-denied");
   case Kind::NotDirectory:
-    return "Not a folder.";
+    return i18n::tr("errors.file.not-folder");
   case Kind::IsDirectory:
-    return "The item is a folder.";
+    return i18n::tr("errors.file.is-folder");
   case Kind::Exists:
-    return "An item with that name already exists.";
+    return i18n::tr("errors.file.exists");
   case Kind::NotEmpty:
-    return "The folder is not empty.";
+    return i18n::tr("errors.file.not-empty");
   case Kind::NameTooLong:
-    return "The name is too long.";
+    return i18n::tr("errors.file.name-too-long");
   case Kind::NoSpace:
-    return "There is not enough space.";
+    return i18n::tr("errors.file.no-space");
   case Kind::ReadOnly:
-    return "The location is read-only.";
+    return i18n::tr("errors.file.read-only");
   case Kind::InvalidArgument:
-    return "The request is not valid.";
+    return i18n::tr("errors.file.invalid-request");
   case Kind::WouldRecurse:
-    return "A folder cannot be placed inside itself.";
+    return i18n::tr("errors.file.into-itself");
   case Kind::WouldMerge:
-    return "The folders would have to be merged.";
+    return i18n::tr("errors.file.would-merge");
   case Kind::NotMounted:
-    return "The location is not mounted.";
+    return i18n::tr("errors.file.not-mounted");
   case Kind::Unavailable:
-    return "The location is unavailable.";
+    return i18n::tr("errors.file.location-unavailable");
   case Kind::Unsupported:
-    return "This operation is not supported here.";
+    return i18n::tr("errors.file.not-supported");
   case Kind::Changed:
-    return "The item changed. Try again.";
+    return i18n::tr("errors.file.source-changed");
   case Kind::Cancelled:
-    return "Cancelled.";
+    return i18n::tr("common.cancelled-message");
   case Kind::Other:
     break;
   }
-  return "The operation failed.";
+  return i18n::tr("errors.file.failed");
 }
 
 std::string luciole::fileErrorText(const std::optional<FileError>& error) {
@@ -55,13 +57,13 @@ std::string luciole::nameErrorText(const FileError& error, std::string_view miss
   switch (error.kind) {
   case Kind::Exists:
   case Kind::NotEmpty:
-    return "An item with that name already exists.";
+    return i18n::tr("errors.file.exists");
   case Kind::NameTooLong:
-    return "The name is too long for this folder.";
+    return i18n::tr("errors.file.path-too-long");
   case Kind::Denied:
-    return "Permission denied.";
+    return i18n::tr("errors.file.permission-denied");
   case Kind::Missing:
-    return std::string(missing);
+    return missing.empty() ? i18n::tr("errors.file.parent-not-found") : std::string(missing);
   default:
     return fileErrorText(error);
   }

@@ -125,6 +125,152 @@ namespace {
   void wait(luciole::ArchiveService& service, Pump& pump) {
     pump.until([&] { return !service.busy(); });
   }
+  luciole::ArchivePasswordRequest passwordRequest(luciole::ArchiveService& service, Pump& pump);
+  std::string fixtureBytes(const auto& fixture);
+  void testMeasuredTotals(const Fixture& fixture, Pump& pump) {
+    const auto src = fixture.root / "measured-src";
+    fs::create_directories(src / "inner");
+    write(src / "one.txt", std::string(1000, 'a'));
+    write(src / "inner/two.txt", std::string(500, 'b'));
+    fs::create_symlink("one.txt", src / "link");
+    luciole::ArchiveService service;
+    const auto archive = fixture.root / "measured.zip";
+    TEST_CHECK(service.compress({location(src)}, location(archive), luciole::ArchiveFormat::Zip));
+    pump.until([&] { return service.totalBytes() > 0 && service.totalItems() > 0; });
+    TEST_CHECK(service.totalBytes() == 1500 && service.totalItems() == 5);
+    wait(service, pump);
+    TEST_CHECK(!service.error() && service.bytes() == 1500 && service.items() == 5);
+    const auto dest = fixture.root / "measured-dest";
+    TEST_CHECK(service.extract(location(archive), location(dest)));
+    pump.until([&] { return service.totalBytes() > 0 && service.totalItems() > 0; });
+    TEST_CHECK(service.totalBytes() == 1500 && service.totalItems() == 5);
+    wait(service, pump);
+    TEST_CHECK(!service.error() && service.bytes() == 1500 && service.completedItems() == service.totalItems());
+    // A selection narrows the denominators to the selected entries and their bytes.
+    const auto selected = fixture.root / "measured-sel";
+    TEST_CHECK(service.extract(location(archive), location(selected), {"measured-src/one.txt"}));
+    pump.until([&] { return service.totalBytes() > 0 && service.totalItems() > 0; });
+    TEST_CHECK(service.totalBytes() == 1000 && service.totalItems() == 1);
+    wait(service, pump);
+    TEST_CHECK(!service.error() && service.completedItems() == 1);
+    // Hard-link aliases share one body; each alias counts once that body is extracted.
+    const auto links = fixture.root / "links.tar";
+    tar(links,
+        {{"dir/real", "linked data", {}, AE_IFREG, 04777},
+         {"alias", {}, "dir/real", AE_IFREG},
+         {"safe", {}, "dir/../dir/real", AE_IFLNK}});
+    const auto linkDest = fixture.root / "measured-links";
+    TEST_CHECK(service.extract(location(links), location(linkDest)));
+    pump.until([&] { return service.totalItems() > 0; });
+    TEST_CHECK(service.totalItems() == 4 && service.totalBytes() == 11);
+    wait(service, pump);
+    TEST_CHECK(!service.error() && service.completedItems() == 4);
+    // A single compressed file has no size until decoded, so its byte total stays unknown.
+    const auto gz = fixture.root / "dump.SQL.gz";
+    {
+      const std::unique_ptr<struct archive, decltype(&archive_write_free)> writer(
+          archive_write_new(), &archive_write_free
+      );
+      TEST_CHECK(archive_write_add_filter(writer.get(), ARCHIVE_FILTER_GZIP) == ARCHIVE_OK);
+      TEST_CHECK(archive_write_set_format_raw(writer.get()) == ARCHIVE_OK);
+      TEST_CHECK(archive_write_open_filename(writer.get(), gz.c_str()) == ARCHIVE_OK);
+      const std::unique_ptr<struct archive_entry, decltype(&archive_entry_free)> entry(
+          archive_entry_new(), &archive_entry_free
+      );
+      archive_entry_set_filetype(entry.get(), AE_IFREG);
+      TEST_CHECK(archive_write_header(writer.get(), entry.get()) == ARCHIVE_OK);
+      TEST_CHECK(archive_write_data(writer.get(), "select 1;", 9) == 9);
+    }
+    const auto single = fixture.root / "measured-single";
+    TEST_CHECK(service.extract(location(gz), location(single)));
+    wait(service, pump);
+    TEST_CHECK(!service.error() && read(single / "dump.SQL") == "select 1;");
+    TEST_CHECK(service.totalBytes() == 0 && service.totalItems() == 1);
+    // Provider-run unpacking (encrypted 7z) credits only when its child process ends, so the
+    // denominators stay withheld and the row keeps its spinner instead of a stuck bar.
+    if (const auto* const encrypted =
+            std::ranges::find(sevenzip_fixtures::archives, true, &sevenzip_fixtures::Fixture::encrypted);
+        encrypted != sevenzip_fixtures::archives.end()) {
+      const auto path = fixture.root / "metered.7z";
+      write(path, fixtureBytes(*encrypted));
+      luciole::ArchiveService metered;
+      TEST_CHECK(metered.inspect(location(path)));
+      wait(metered, pump);
+      const auto known = metered.catalog();
+      TEST_CHECK(metered.extract(location(path), location(fixture.root / "metered-7z"), {}, known));
+      const auto request = passwordRequest(metered, pump);
+      TEST_CHECK(metered.providePassword(request.id, "fixture-pass"));
+      wait(metered, pump);
+      TEST_CHECK(!metered.error());
+      TEST_CHECK(metered.totalBytes() == 0 && metered.totalItems() == 0);
+    }
+  }
+  void testExtractionStorage(const Fixture& fixture, Pump& pump) {
+    const auto source = fixture.root / "storage.zip";
+    const auto parent = fixture.root / "outputs";
+    const auto destination = parent / "extracted";
+    fs::create_directory(parent);
+    makeArchive(source, {{"folder/payload", "destination filesystem bytes", ""}}, ARCHIVE_FORMAT_ZIP);
+    const auto original = read(source);
+    const auto unavailableTmp = fixture.root / "not-a-folder";
+    write(unavailableTmp, "temporary path canary");
+    TEST_CHECK(::setenv("TMPDIR", unavailableTmp.c_str(), 1) == 0);
+    luciole::archive_work::Progress progress;
+    const luciole::CancelToken cancel;
+    auto prepared =
+        luciole::archive_work::extract(location(source), location(destination), {}, {}, false, {}, cancel, progress);
+    const fs::path stage(prepared.stage);
+    TEST_CHECK(stage.parent_path() == parent && stage.filename().native().starts_with('.'));
+    struct stat mode{};
+    TEST_CHECK(::stat(stage.c_str(), &mode) == 0 && (mode.st_mode & 0777) == 0700);
+    TEST_CHECK(read(fs::path(*prepared.output->nativePath()) / "folder/payload") == "destination filesystem bytes");
+    TEST_CHECK(!fs::exists(destination) && fs::is_empty(fixture.root / "tmp"));
+    TEST_CHECK(!luciole::archive_work::cleanup({prepared.stage}) && fs::is_empty(parent));
+
+    luciole::ArchiveService service;
+    TEST_CHECK(service.extract(location(source), location(destination)));
+    wait(service, pump);
+    TEST_CHECK(!service.error() && read(destination / "folder/payload") == "destination filesystem bytes");
+    TEST_CHECK(std::distance(fs::directory_iterator(parent), fs::directory_iterator{}) == 1);
+    TEST_CHECK(service.inspect(location(source)));
+    wait(service, pump);
+    TEST_CHECK(!service.error() && service.openMember("folder/payload"));
+    wait(service, pump);
+    TEST_CHECK(service.error() && !service.takeOpenedMember());
+    TEST_CHECK(read(unavailableTmp) == "temporary path canary" && read(source) == original);
+    TEST_CHECK(::setenv("TMPDIR", (fixture.root / "tmp").c_str(), 1) == 0);
+    TEST_CHECK(service.openMember("folder/payload"));
+    wait(service, pump);
+    const auto member = service.takeOpenedMember();
+    TEST_CHECK(!service.error() && member);
+    const auto relative = fs::path(*member->location.nativePath()).lexically_relative(fixture.root / "tmp");
+    TEST_CHECK(!relative.empty() && *relative.begin() != "..");
+    TEST_CHECK(read(*member->location.nativePath()) == "destination filesystem bytes");
+    service.shutdown();
+    wait(service, pump);
+    TEST_CHECK(fs::is_empty(fixture.root / "tmp"));
+
+    // A prepared destination-side stage must be removed after cancellation, skipping or owner destruction.
+    for (unsigned action = 0; action < 3; ++action) {
+      auto owner = std::make_unique<luciole::ArchiveService>();
+      TEST_CHECK(owner->extract(location(source), location(destination)));
+      pump.until([&] { return owner->conflict().has_value() || !owner->busy(); });
+      TEST_CHECK(owner->conflict());
+      TEST_CHECK(std::distance(fs::directory_iterator(parent), fs::directory_iterator{}) == 2);
+      if (action == 0) {
+        owner->cancel();
+        wait(*owner, pump);
+      } else if (action == 1) {
+        TEST_CHECK(owner->resolve(owner->conflict()->id, luciole::TransferConflictChoice::Skip));
+        wait(*owner, pump);
+      } else {
+        owner.reset();
+        pump.until([&] { return std::distance(fs::directory_iterator(parent), fs::directory_iterator{}) == 1; });
+      }
+      TEST_CHECK(std::distance(fs::directory_iterator(parent), fs::directory_iterator{}) == 1);
+      TEST_CHECK(read(destination / "folder/payload") == "destination filesystem bytes" && read(source) == original);
+    }
+  }
   void testSearchOnlyAncestors() {
     // Run in a separate process so root CI can exercise actual read-permission denial.
     if (::geteuid() == 0) {
@@ -166,6 +312,24 @@ namespace {
     TEST_CHECK(read(archive) == original);
     TEST_CHECK(::setenv("TMPDIR", ordinaryTmp.c_str(), 1) == 0);
     TEST_CHECK(::chmod(users.c_str(), 0700) == 0);
+  }
+  void testDestinationFilesystem(const fs::path& parent) {
+    Fixture fixture;
+    Pump pump;
+    const auto source = fixture.root / "filesystem.tar";
+    tar(source, {{"folder/payload", "filesystem payload bytes", ""}, {"alias", "", "folder/payload"}});
+    const auto original = read(source);
+    TEST_CHECK(fs::is_empty(parent));
+    luciole::ArchiveService service;
+    TEST_CHECK(service.extract(location(source), location(parent / "output")));
+    wait(service, pump);
+    if (service.error()) {
+      throw std::runtime_error(service.error()->message);
+    }
+    TEST_CHECK(read(parent / "output/folder/payload") == "filesystem payload bytes");
+    TEST_CHECK(read(parent / "output/alias") == "filesystem payload bytes");
+    TEST_CHECK(read(source) == original && fs::is_empty(fixture.root / "tmp"));
+    TEST_CHECK(std::distance(fs::directory_iterator(parent), fs::directory_iterator{}) == 1);
   }
   void testRoundTrips(const Fixture& fixture, Pump& pump) {
     const auto src = fixture.root / "source";
@@ -1452,6 +1616,12 @@ namespace {
       luciole::ArchiveService service;
       TEST_CHECK(service.inspect(location(source)));
       wait(service, pump);
+      if (reference.error == "Encrypted RAR") {
+        // Encrypted RAR goes to the 7-Zip provider; this synthetic member has damaged headers for 7-Zip.
+        TEST_CHECK(service.error() && !service.passwordRequest() && !service.catalog());
+        TEST_CHECK(fs::is_empty(fixture.root / "tmp"));
+        continue;
+      }
       if (!reference.error.empty()) {
         TEST_CHECK(service.error() && service.error()->kind == luciole::FileErrorKind::Unsupported);
         TEST_CHECK(
@@ -1632,8 +1802,9 @@ namespace {
       luciole::ArchiveService service;
       TEST_CHECK(service.inspect(location(source)));
       wait(service, pump);
-      TEST_CHECK(service.error() && service.error()->kind == luciole::FileErrorKind::Unsupported);
-      TEST_CHECK(service.error()->message.contains("Encrypted RAR") && !service.passwordRequest());
+      // Header-encrypted RAR is listed by 7-Zip, which rejects these truncated headers without a prompt.
+      TEST_CHECK(service.error() && service.error()->kind == luciole::FileErrorKind::InvalidArgument);
+      TEST_CHECK(!service.passwordRequest() && !service.catalog());
     }
   }
   void testEncryptedSevenZip(
@@ -1929,7 +2100,7 @@ namespace {
     luciole::archive_work::Passwords passwords;
     passwords.values.emplace_back("fixture-pass");
     const auto stamp = input.fingerprint();
-    const auto catalog = luciole::archive_work::sevenZipCatalog(input, work, passwords);
+    const auto catalog = luciole::archive_work::sevenZipCatalog(input, work, passwords, "7z");
     TEST_CHECK(catalog.size() == 3 && catalog[1].path == "folder/first.txt" && catalog[1].encrypted);
     TEST_CHECK(input.seek(0, SEEK_END) == static_cast<std::int64_t>(original.size()));
     const auto fd = input.duplicateSingle();
@@ -2034,7 +2205,7 @@ esac
       }
       bool failed = false;
       try {
-        luciole::archive_work::extractSevenZip(input, work, passwords, {"same.txt"}, true, 12, output.native());
+        luciole::archive_work::extractSevenZip(input, work, passwords, {"same.txt"}, true, 12, output.native(), "7z");
       } catch (const std::exception&) {
         failed = true;
       }
@@ -2058,7 +2229,7 @@ esac
       passwords.values.emplace_back("fixture-pass");
       std::optional<luciole::FileErrorKind> rejected;
       try {
-        (void)luciole::archive_work::sevenZipCatalog(input, work, passwords);
+        (void)luciole::archive_work::sevenZipCatalog(input, work, passwords, "7z");
       } catch (const luciole::FileErrorException& error) {
         rejected = error.error().kind;
       }
@@ -2078,7 +2249,7 @@ esac
     luciole::archive_work::Input input(location(source), work);
     luciole::archive_work::Passwords passwords;
     passwords.values.emplace_back("fixture-pass");
-    const auto members = luciole::archive_work::sevenZipCatalog(input, work, passwords);
+    const auto members = luciole::archive_work::sevenZipCatalog(input, work, passwords, "7z");
     TEST_CHECK(members.size() == 1 && members[0].path == "member");
     return 0;
   }
@@ -2793,6 +2964,11 @@ esac
 } // namespace
 int main(int argc, char** argv) {
   try {
+    if (argc == 3 && std::string_view(argv[1]) == "--destination-filesystem") {
+      testDestinationFilesystem(argv[2]);
+      std::println("archive destination filesystem checks passed");
+      return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--batch-extraction") {
       Fixture fixture;
       Pump pump;
@@ -2847,6 +3023,7 @@ int main(int argc, char** argv) {
     }
     Fixture fixture;
     Pump pump;
+    testExtractionStorage(fixture, pump);
     testLiteralSourceLinks(fixture, pump);
     testRarProviders(fixture, pump);
     testRarStoredChunks(fixture, pump);
@@ -2869,6 +3046,7 @@ int main(int argc, char** argv) {
     testXzMemberFromLargeArchive(fixture, pump);
     testCompressedTarProviders(fixture, pump);
     testCompressedFile(fixture, pump);
+    testMeasuredTotals(fixture, pump);
     testCompressedTarFailures(fixture, pump);
     testCompressedPaddingLimit(fixture, pump);
     testRoundTrips(fixture, pump);

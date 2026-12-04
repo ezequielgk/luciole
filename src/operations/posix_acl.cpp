@@ -2,6 +2,7 @@
 
 #include "fs/file_error.h"
 #include "fs/posix_fd.h"
+#include "i18n/i18n.h"
 
 #include <acl/libacl.h>
 #include <algorithm>
@@ -25,10 +26,7 @@ namespace {
   std::string path(int fd) {
     const auto value = luciole::statFd(fd);
     if (!S_ISREG(value.st_mode) && !S_ISDIR(value.st_mode)) {
-      luciole::throwFileError(
-          luciole::FileErrorKind::Unsupported,
-          "ACL editing supports native regular files and folders, without following links."
-      );
+      luciole::throwFileError(luciole::FileErrorKind::Unsupported, i18n::tr("permissions.acl.unsupported-target"));
     }
     return "/proc/self/fd/" + std::to_string(fd);
   }
@@ -47,7 +45,7 @@ namespace {
         || parsed.ec != std::errc{}
         || parsed.ptr != text.data() + text.size()
         || value == std::numeric_limits<std::uint32_t>::max()) {
-      invalid("Invalid ACL account ID.");
+      invalid(i18n::tr("permissions.acl.account-id-invalid"));
     }
     return value;
   }
@@ -59,7 +57,7 @@ namespace {
   }
   Acl build(const std::vector<luciole::AclEntry>& entries) {
     if (entries.size() > luciole::maxAclEntries) {
-      invalid("The ACL editor supports at most 128 entries per list.");
+      invalid(i18n::tr("permissions.acl.editor-entry-limit"));
     }
     Acl acl(::acl_init(static_cast<int>(entries.size())));
     if (!acl) {
@@ -68,11 +66,11 @@ namespace {
     for (const auto& value : entries) {
       const auto tag = static_cast<std::size_t>(value.tag);
       if (tag >= tags.size() || value.permissions > 7) {
-        invalid("Invalid ACL tag or permissions.");
+        invalid(i18n::tr("permissions.acl.tag-invalid"));
       }
       const bool named = value.tag == luciole::AclTag::User || value.tag == luciole::AclTag::Group;
       if (!named && !value.qualifier.empty()) {
-        invalid("Only named user/group entries accept an account.");
+        invalid(i18n::tr("permissions.acl.account-not-allowed"));
       }
       acl_entry_t entry = nullptr;
       auto* raw = acl.release();
@@ -101,7 +99,7 @@ namespace {
       check(::acl_set_permset(entry, permissions));
     }
     if (!entries.empty() && ::acl_valid(acl.get()) != 0) {
-      invalid("Invalid ACL: require owner, owning group and others; named accounts need a mask and unique IDs.");
+      invalid(i18n::tr("permissions.acl.structure-invalid"));
     }
     return acl;
   }
@@ -112,7 +110,7 @@ namespace {
     }
     const auto count = ::acl_entries(acl.get());
     if (count < 0 || count > static_cast<int>(luciole::maxAclEntries)) {
-      luciole::throwFileError(luciole::FileErrorKind::Unsupported, "The ACL exceeds the editor's 128-entry limit.");
+      luciole::throwFileError(luciole::FileErrorKind::Unsupported, i18n::tr("permissions.acl.entry-limit"));
     }
     std::vector<luciole::AclEntry> entries;
     acl_entry_t entry = nullptr;
@@ -125,7 +123,9 @@ namespace {
       check(::acl_get_tag_type(entry, &tag));
       const auto* const found = std::ranges::find(tags, tag);
       if (found == tags.end()) {
-        luciole::throwFileError(luciole::FileErrorKind::Unsupported, "Unsupported ACL entry type.");
+        luciole::throwFileError(
+            luciole::FileErrorKind::Unsupported, i18n::tr("permissions.acl.entry-type-unsupported")
+        );
       }
       luciole::AclEntry value{static_cast<luciole::AclTag>(found - tags.begin()), {}, 0};
       if (tag == ACL_USER || tag == ACL_GROUP) {
@@ -164,17 +164,17 @@ luciole::AclInfo luciole::inspectAcl(int descriptor) {
     }
     info.supported = true;
   } catch (const std::exception& error) {
-    info.message = "ACL unavailable: " + std::string(error.what());
+    info.message = i18n::tr("permissions.acl.unavailable", "error", error.what());
   }
   return info;
 }
 std::vector<luciole::AclEntry>
 luciole::normalizeAcl(std::vector<AclEntry> entries, bool allowEmpty, const AclResolver& resolve) {
   if (!allowEmpty && entries.empty()) {
-    invalid("The access ACL cannot be empty.");
+    invalid(i18n::tr("permissions.acl.access-empty"));
   }
   if (entries.size() > maxAclEntries) {
-    invalid("The ACL editor supports at most 128 entries per list.");
+    invalid(i18n::tr("permissions.acl.editor-entry-limit"));
   }
   for (auto& entry : entries) {
     if (entry.tag == AclTag::User || entry.tag == AclTag::Group) {
@@ -197,7 +197,7 @@ luciole::AclEdit luciole::normalizeAclEdit(AclEdit edit, const AclResolver& reso
 void luciole::writeAcl(int descriptor, bool defaults, const std::vector<AclEntry>& entries) {
   const auto file = path(descriptor);
   if (!defaults && entries.empty()) {
-    invalid("The access ACL cannot be empty.");
+    invalid(i18n::tr("permissions.acl.access-empty"));
   }
   const auto acl = build(entries);
   check(::acl_set_file(file.c_str(), defaults ? ACL_TYPE_DEFAULT : ACL_TYPE_ACCESS, acl.get()));
@@ -218,17 +218,17 @@ bool luciole::skipsDefaults(const AclInfo& actual, const AclPatchEdit& edit) {
 }
 luciole::AclPatchEdit luciole::normalizeAclPatch(AclPatchEdit edit, const AclResolver& resolve) {
   if (edit.defaultPolicy < AclDefaultPolicy::Keep || edit.defaultPolicy > AclDefaultPolicy::Remove) {
-    invalid("Invalid default ACL policy.");
+    invalid(i18n::tr("permissions.acl.default-policy-invalid"));
   }
   if ((edit.defaultPolicy == AclDefaultPolicy::Keep || edit.defaultPolicy == AclDefaultPolicy::Remove)
       && (!edit.defaults.entries.empty() || edit.defaults.maskPolicy != AclMaskPolicy::Keep)) {
-    invalid("Choose Edit existing or Create before changing default rules.");
+    invalid(i18n::tr("permissions.acl.default-policy-required"));
   }
   for (auto* list : {&edit.access, &edit.defaults}) {
     if (list->entries.size() > maxAclEntries
         || list->maskPolicy < AclMaskPolicy::Keep
         || list->maskPolicy > AclMaskPolicy::RemoveUnused) {
-      invalid("Invalid ACL patch or too many rules (maximum 128 per list).");
+      invalid(i18n::tr("permissions.acl.patch-invalid"));
     }
     std::set<std::pair<AclTag, std::string>> seen;
     for (auto& entry : list->entries) {
@@ -239,17 +239,17 @@ luciole::AclPatchEdit luciole::normalizeAclPatch(AclPatchEdit edit, const AclRes
           || (entry.permissions && (*entry.permissions > 7 || entry.mask == 0))
           || (!entry.permissions && !named)
           || (!named && !entry.qualifier.empty())) {
-        invalid("Invalid ACL rule change.");
+        invalid(i18n::tr("permissions.acl.rule-change-invalid"));
       }
       if (entry.tag == AclTag::Mask && list->maskPolicy != AclMaskPolicy::Keep) {
-        invalid("Choose either mask bit changes or an automatic mask policy.");
+        invalid(i18n::tr("permissions.acl.mask-conflict"));
       }
       if (named) {
         entry.qualifier = std::to_string(resolve(entry.tag, entry.qualifier));
         (void)numeric(entry.qualifier);
       }
       if (!seen.emplace(entry.tag, entry.qualifier).second) {
-        invalid("Each account or ACL role can be changed only once per list.");
+        invalid(i18n::tr("permissions.acl.duplicate-change"));
       }
     }
   }
@@ -258,7 +258,8 @@ luciole::AclPatchEdit luciole::normalizeAclPatch(AclPatchEdit edit, const AclRes
 luciole::AclEdit luciole::patchAcl(const AclInfo& actual, const AclPatchEdit& edit) {
   if (!actual.supported) {
     throwFileError(
-        FileErrorKind::Unsupported, actual.message.empty() ? "ACL inspection is unavailable." : actual.message
+        FileErrorKind::Unsupported,
+        actual.message.empty() ? i18n::tr("permissions.acl.inspect-unavailable") : actual.message
     );
   }
   const auto patch = [](std::vector<AclEntry> entries, const AclListPatch& changes) {
@@ -286,12 +287,12 @@ luciole::AclEdit luciole::patchAcl(const AclInfo& actual, const AclPatchEdit& ed
     });
     const auto group = std::ranges::find(entries, AclTag::OwningGroup, &AclEntry::tag);
     if (group == entries.end()) {
-      invalid("The owning-group rule is missing.");
+      invalid(i18n::tr("permissions.acl.owning-group-missing"));
     }
     std::uint32_t rights = group->permissions;
     if (changes.maskPolicy == AclMaskPolicy::RemoveUnused) {
       if (named) {
-        invalid("Cannot remove the mask while named rules remain.");
+        invalid(i18n::tr("permissions.acl.mask-required"));
       }
       if (mask != entries.end()) {
         entries.erase(mask);
@@ -352,20 +353,23 @@ std::string luciole::describeAcl(const AclInfo& info) {
       continue;
     }
     const auto& entries = defaults ? info.defaults : info.access;
-    text += defaults ? "  Default ACL" : "  Access ACL";
-    text += entries.empty() ? ": none\n" : ":\n";
+    text += "  " + (defaults ? i18n::tr("permissions.acl.default-list") : i18n::tr("permissions.acl.access-list"));
+    text += entries.empty() ? ": " + i18n::tr("permissions.acl-tag.none") + "\n" : std::string(":\n");
     const auto mask = std::ranges::find(entries, AclTag::Mask, &AclEntry::tag);
     for (const auto& entry : entries) {
-      constexpr std::array roles{"owner", "user", "owning group", "group", "mask", "other"};
+      constexpr std::array roleKeys{"permissions.acl-tag.owner",        "permissions.acl-tag.user",
+                                    "permissions.acl-tag.owning-group", "permissions.acl-tag.group",
+                                    "permissions.acl-tag.mask",         "permissions.acl-tag.other"};
       text += "    "
-          + std::string(roles.at(static_cast<std::size_t>(entry.tag)))
+          + i18n::tr(roleKeys.at(static_cast<std::size_t>(entry.tag)))
           + ":"
           + entry.qualifier
           + ":"
           + permissions(entry.permissions);
       if (mask != entries.end()
           && (entry.tag == AclTag::User || entry.tag == AclTag::OwningGroup || entry.tag == AclTag::Group)) {
-        text += " effective:" + permissions(entry.permissions & mask->permissions);
+        text +=
+            " " + i18n::tr("permissions.acl-tag.effective") + ":" + permissions(entry.permissions & mask->permissions);
       }
       text += '\n';
     }

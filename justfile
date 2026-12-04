@@ -55,7 +55,7 @@ build m=mode: (_ensure-configured m)
 
 [arg("m", pattern="debug|release|asan")]
 run m=mode: (build m)
-    LUCIOLE_ASSETS_DIR="$PWD/lib/assets" ./build-$1/luciole
+    ./build-$1/luciole
 
 [arg("m", pattern="debug|release|asan")]
 test m=mode *args: (_ensure-configured m)
@@ -203,6 +203,14 @@ lint-prose:
         print("\n".join(errors), file=sys.stderr)
         sys.exit(1)
 
+# Missing or unused translation keys in assets/translations/en.json.
+i18n-check:
+    python3 tools/i18n-check.py --unused --fail-on-unused
+
+# English literals in src/ (or the given paths) not yet behind i18n::tr; a migration worklist, not a gate.
+i18n-raw *paths:
+    python3 tools/i18n-check.py --raw "$@"
+
 # Palette roles blended with a literal alpha (`colorSpecFromRole(ColorRole::X, 0.4F)`) are banned in src/.
 # lib/ is a copy of noctalia-shell and covered by its own role-alpha-check there.
 role-alpha-check:
@@ -238,6 +246,10 @@ role-alpha-check:
 
 lint-python:
     just _files python | xargs -0 -r python3 -m py_compile
+
+# Regressions for the GitHub workflow scripts. Pure Python, builds nothing.
+test-workflows:
+    python3 -m unittest discover -s .github/workflows/scripts -p 'test_*.py'
 
 [arg("m", pattern="debug|release|asan")]
 fix m=mode: (_ensure-configured m)

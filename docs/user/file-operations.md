@@ -6,13 +6,23 @@ Copy, move, create and rename files, and watch running jobs in the File Operatio
 
 Select items, press `Ctrl+C` to copy or `Ctrl+X` to cut, open the destination folder and press `Ctrl+V`. Paste is also in the context menus, including List view. Clipboard transfers and drag and drop work between Luciole windows and with other applications.
 
+Files on a phone or camera connected over MTP or PTP can be copied or cut into a local folder, by clipboard or drag and drop; dragging copies by default. Folders arrive file by file, so if the phone disconnects, the finished files stay and **Retry** copies only the rest. Unlock the phone and choose **File transfer** in its USB settings first.
+
+Local files and folders can also be copied or moved onto a phone, and items moved or copied within the same phone. Open one of the phone's storages, such as **Internal shared storage**, first: the phone's top level only lists them. Each item is written under a hidden name and takes its real name only once it has fully arrived, so a cancelled or failed copy leaves nothing behind, and **Replace** removes the old file only after the new one is complete. Phones keep no modified dates for copied files; they show when the copy was made. Cameras, and copies between two different phones, are not supported, and clipboard images can only be pasted into local folders.
+
 When copying or moving to removable storage or mounted network shares, progress follows the destination's writeback rather than racing ahead into the page cache. On removable storage, File Operations also shows **Writing to device…** while the filesystem finishes writing. Wait for completion before ejecting the drive. If writing fails after a file appears in the destination, the report marks the transfer partial and lists any retained replacement.
+
+A move between separate mount points can require copying and then removing the original, even when both folders are on the same drive. This includes separate bind mounts of folders on NTFS-3G. Luciole finishes writing the destination before removing the copied sources.
+
+Folder transfers to NTFS-3G and their Undo/Redo check folder contents without treating a change in the filesystem's directory index size as a file edit. Actual changes to copied files or folder contents still invalidate history.
 
 To copy paths as text, use **Copy Location**: **Path** (`Ctrl+Alt+C`) or **URI** (`Ctrl+Alt+U`). Several items are separated by newlines. To change these shortcuts, see [keybinds](keybinds.md).
 
 ## Administrator access
 
 Right-click a local folder, or the background of the current local folder, and choose **Open as Administrator**. **Alt+Shift+Enter** performs the same action for a selected folder, uses the current folder when nothing is selected, and returns an administrator pane to normal access. Change **Administrator Access** in Settings → Keybinds to rebind or disable it. Your desktop authentication agent asks for authorization when required. Luciole opens the folder through `admin:///`; the window continues running under your account.
+
+Cancelling authorization stops the remaining automatic requests for that folder load. Refresh or open the folder again to retry. Your desktop may report cancelled authorization as permission denied.
 
 The location bar shows **Administrator** (a shield badge in a small window). Click it, or choose **Return to Normal Access** in the folder background menu, to open the same folder with your ordinary permissions. Each pane has its own location. Returning one pane does not revoke cached system authorization or change another administrator pane. Running jobs continue until they finish or you cancel them in File Operations.
 
@@ -28,7 +38,7 @@ If the clipboard holds an image (PNG, JPEG, WebP, GIF, BMP, TIFF or SVG), `Ctrl+
 
 ## Drag and drop
 
-Drop files on a folder, or anywhere in the destination pane to use the folder shown. Dropping on a file uses its folder.
+Drop files on a folder, or anywhere in the destination pane to use the folder shown. Dropping on a file uses its folder. Rest a drag on a folder for half a second to open it: Columns shows its column, List with expandable folders expands it, otherwise the view moves into it. Moving the pointer starts the wait again, so passing over folders does not open them. Rest on the Up button to go to the parent folder.
 
 | Modifier | Result |
 |---|---|
@@ -62,7 +72,7 @@ The folder background menu offers **New Folder** (`Ctrl+Shift+N`) and **New Docu
 
 ## Rename
 
-Press `F2` to rename one item. With several native items from one folder selected, it opens batch rename; check the preview before applying.
+Press `F2` to rename one item inline in List, Grid or Column view. The name is selected without its extension; press `F2` again to include the extension and toggle back. Use `Left` and `Right` to move within the text, `Up` and `Down` (or `Tab` and `Shift+Tab`) to commit and move directly to an adjacent item, `Enter` to confirm, and `Escape` to cancel. Clicking outside the editor commits a valid change and discards an invalid one. With several native items from one folder selected, `F2` opens batch rename; check the preview before applying.
 
 Choose **Regex** to replace every match of an ECMAScript regular expression. In **Replace**, `$1`, `$2` insert captured groups, `$&` the whole match and `$$` a dollar sign. With **Keep extensions** on, find `^IMG_(\d+)$` and replace with `Photo-$1` to turn `IMG_0042.jpg` into `Photo-0042.jpg`.
 
@@ -73,12 +83,15 @@ Choose **Regex** to replace every match of an ECMAScript regular expression. In 
 
 ## File Operations popover
 
-The toolbar **File Operations** button shows the number of active jobs. Open it, or use **File Operations** in the main menu, to see every tab and window of this Luciole: progress, bytes, item totals, pending decisions and results. Jobs cannot be paused.
+The toolbar **File Operations** button shows a busy glyph while jobs run, with a thin bar along its bottom edge while every running job's progress is known; its tooltip names the job or counts the active ones. Open it, or use **File Operations** in the main menu, to see every tab and window of this Luciole inline: progress bar and percentage, bytes transferred, transfer speed, file counts, remaining time, current item, pending decisions and results. Copy and move jobs measure their sources first across local folders, phones and cameras, mounted network shares and remote locations, falling back to a lower bound if a large remote tree hits the scan limit. A move that stays on the same drive renames the folder instead of copying it, and jobs with no byte payload (such as creating links) track item progress once multiple items complete or omit the bar for a single item. Extract and Compress jobs measure against the archive listing and the source files, showing byte and entry totals whenever they are knowable, see [archives](archives.md).
+
+Running rows show their actions as icons; hover one for its name.
 
 - **Cancel** stops remaining work; finished effects remain. Closing the popover does not cancel.
+- **Pause** parks a local copy or move at its next chunk, item or measurement boundary; **Resume** continues the same job. Data already handed to the filesystem still lands. Remote jobs, link creation and history replay have no pause point. A paused job can still be cancelled.
 - **Review** returns to the page waiting for your decision.
-- **Details** shows a report; **Copy Report** copies it.
+- **Details** appears on a finished job that failed, ended partially or was cancelled, and shows every measured field and the per-item report; **Copy Report** copies it. A job that finished cleanly shows how long it took on its row instead.
 - **Retry Failed** appears while retry information lasts and skips finished items.
-- **Clear Finished** drops results; the latest 12 are kept until then or until you quit.
+- **Clear**, in the popover header, drops the finished results right away; the latest 12 are kept until then or until you quit.
 
 The popover closes when the window is resized.

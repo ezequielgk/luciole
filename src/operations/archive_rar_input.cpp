@@ -1,5 +1,7 @@
 #include "operations/archive_rar_input.h"
 
+#include "i18n/i18n.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -7,13 +9,10 @@
 namespace {
   using namespace luciole;
   [[noreturn]] void invalid() {
-    throwFileError(FileErrorKind::InvalidArgument, "RAR archive has an invalid or truncated header.");
+    throwFileError(FileErrorKind::InvalidArgument, i18n::tr("archive.rar.header-invalid"));
   }
   [[noreturn]] void multipart() {
-    throwFileError(FileErrorKind::Unsupported, "Multipart RAR archives are not supported yet.");
-  }
-  [[noreturn]] void encrypted() {
-    throwFileError(FileErrorKind::Unsupported, "Encrypted RAR archives are not supported by the archive provider.");
+    throwFileError(FileErrorKind::Unsupported, i18n::tr("archive.rar.multipart-unsupported"));
   }
   unsigned little16(std::span<const unsigned char> bytes, std::size_t position) {
     return bytes[position] | (static_cast<unsigned>(bytes[position + 1]) << 8);
@@ -35,7 +34,8 @@ namespace {
     }
     invalid();
   }
-  void validateRar5(std::span<const unsigned char> bytes) {
+  // Returns true for an encryption header (headers encrypted with a password).
+  bool validateRar5(std::span<const unsigned char> bytes) {
     std::size_t position = 12; // Signature and header CRC32; libarchive verifies CRCs.
     const auto size = varint(bytes, position);
     if (!size || size > 2U * 1024U * 1024U) {
@@ -45,7 +45,7 @@ namespace {
     bytes = bytes.first(std::min(end, bytes.size()));
     const auto type = varint(bytes, position);
     if (type == 4) {
-      encrypted();
+      return true;
     }
     if (type != 1) {
       invalid();
@@ -60,6 +60,7 @@ namespace {
     if (archiveFlags & 3U) {
       multipart();
     }
+    return false;
   }
 } // namespace
 
@@ -85,14 +86,10 @@ luciole::archive_work::RarInput luciole::archive_work::validateRarInput(Input& i
     if (flags & 1U) {
       multipart();
     }
-    if (flags & 0x80U) {
-      encrypted();
-    }
-    return RarInput::Rar4;
+    return (flags & 0x80U) ? RarInput::Rar4Encrypted : RarInput::Rar4;
   }
   if (prefix[6] == 1 && count >= 8 && prefix[7] == 0) {
-    validateRar5(bytes);
-    return RarInput::Rar5;
+    return validateRar5(bytes) ? RarInput::Rar5Encrypted : RarInput::Rar5;
   }
   invalid();
 }
@@ -137,7 +134,7 @@ namespace {
     }
     const auto total = count + static_cast<std::size_t>(size);
     if (total > budget) {
-      throwFileError(FileErrorKind::Unsupported, "RAR trailing headers exceed the metadata limit.");
+      throwFileError(FileErrorKind::Unsupported, i18n::tr("archive.rar.trailer-metadata-limit"));
     }
     std::vector<unsigned char> header(total);
     std::copy_n(prefix.begin(), count, header.begin());
@@ -149,7 +146,7 @@ namespace {
       expected |= static_cast<std::uint32_t>(header[i]) << (i * 8);
     }
     if (crc32(std::span(header).subspan(4)) != expected) {
-      throwFileError(FileErrorKind::InvalidArgument, "RAR end-header checksum is invalid.");
+      throwFileError(FileErrorKind::InvalidArgument, i18n::tr("archive.rar.end-checksum-invalid"));
     }
     return header;
   }
@@ -186,7 +183,7 @@ void luciole::archive_work::validateRar5End(Input& input, std::int64_t offset, W
     }
     input.seek(static_cast<std::int64_t>(data), SEEK_CUR);
   }
-  throwFileError(FileErrorKind::Unsupported, "RAR has too many trailing headers.");
+  throwFileError(FileErrorKind::Unsupported, i18n::tr("archive.rar.too-many-trailers"));
 }
 
 void luciole::archive_work::verifyRar4Stored(Input& input, std::int64_t offset, Work& work) {
@@ -204,7 +201,7 @@ void luciole::archive_work::verifyRar4Stored(Input& input, std::int64_t offset, 
     const auto flags = little16(bytes, 3);
     const auto size = little16(bytes, 5);
     if (size < 7 || size > work.limits.maxMetadataBytes - metadata) {
-      throwFileError(FileErrorKind::Unsupported, "RAR member headers exceed the metadata limit.");
+      throwFileError(FileErrorKind::Unsupported, i18n::tr("archive.rar.member-metadata-limit"));
     }
     metadata += size;
     const auto little32 = [&](std::size_t position) {
@@ -244,7 +241,7 @@ void luciole::archive_work::verifyRar4Stored(Input& input, std::int64_t offset, 
           remaining -= wanted;
         }
         if (checksum != little32(16)) {
-          throwFileError(FileErrorKind::InvalidArgument, "RAR member checksum is invalid.");
+          throwFileError(FileErrorKind::InvalidArgument, i18n::tr("archive.rar.member-checksum-invalid"));
         }
       }
       input.seek(saved, SEEK_SET);

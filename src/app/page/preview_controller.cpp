@@ -6,6 +6,7 @@
 #include "browser/browser_controller.h"
 #include "config/settings.h"
 #include "core/deferred_call.h"
+#include "i18n/i18n.h"
 #include "platform/desktop_integration.h"
 #include "render/render_context.h"
 #include "thumbnails/preview_service.h"
@@ -38,7 +39,10 @@ void PreviewController::sync() {
   }
   auto& model = m_page.browser().model();
   const auto selected = model.selectedIds();
-  const auto* entry = selected.size() == 1 && model.selectionAvailable() ? model.entry(selected.front()) : nullptr;
+  const auto* item = selected.size() == 1 && model.selectionAvailable() ? model.entry(selected.front()) : nullptr;
+  // A Recent item previews the file it stands for.
+  const auto file = item && item->recentTarget() ? std::optional(item->atRecentTarget()) : std::nullopt;
+  const auto* entry = file ? &*file : item;
   if (entry && (entry->metadataPending || entry->metadataFailed)) {
     m_preview.clear();
     return;
@@ -74,7 +78,7 @@ void PreviewController::openPreviewed(bool with) {
       return;
     }
     if (!m_page.actionState(with ? Action::OpenWith : Action::Open, request).enabled) {
-      m_page.actionError("The previewed item changed. Select it again.");
+      m_page.actionError(i18n::tr("preview.error.source-changed"));
       return;
     }
     if (with) {
@@ -185,7 +189,8 @@ void PreviewController::layoutPane(bool show) {
     m_view->setFill(colorSpecFromRole(ColorRole::Surface, static_cast<float>(m_page.settings().backgroundOpacity)));
     m_view->sync(
         snapshot, m_bounds->width, m_bounds->height,
-        snapshot.entry ? m_page.browser().model().typeLabel(snapshot.entry->id) : ""
+        snapshot.entry ? m_page.browser().model().typeLabel(snapshot.entry->id) : "",
+        m_page.settings().presentation.timeFormat
     );
     // Releasing a shown fallback icon every layout would drop its texture before the async upload lands.
     if (!m_view->showsImage()) {
@@ -219,7 +224,8 @@ void PreviewController::layoutQuickPreview() {
   root->setMaxHeight(height);
   const auto& snapshot = m_preview.snapshot();
   m_quickPreview->sync(
-      snapshot, width, height, snapshot.entry ? m_page.browser().model().typeLabel(snapshot.entry->id) : ""
+      snapshot, width, height, snapshot.entry ? m_page.browser().model().typeLabel(snapshot.entry->id) : "",
+      m_page.settings().presentation.timeFormat
   );
   if (!m_quickPreview->showsImage()) {
     m_quickPreview->clear(m_page.popupSurface()->renderTarget().renderer());
