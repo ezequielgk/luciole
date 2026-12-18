@@ -3,6 +3,7 @@
 #include "browser/location_presentation.h"
 #include "config/keybinds.h"
 #include "i18n/i18n.h"
+#include "render/scene/input_dispatcher.h"
 #include "ui/browser/drive_glyph.h"
 #include "ui/builders.h"
 #include "ui/controls/button.h"
@@ -38,10 +39,11 @@ namespace {
       m_prefix->setMaxWidth(prefix);
       m_arrow->setVisible(info.expandable);
       m_arrow->setGlyph(info.expanded ? "chevron-down" : Style::rtl() ? "chevron-left" : "chevron-right");
-      const auto foreground = selected ? ColorRole::OnPrimary
-          : keyboardFocused            ? ColorRole::OnSecondary
-          : hovered                    ? ColorRole::OnHover
-                                       : ColorRole::OnSurfaceVariant;
+      // Matches the button's label: only a focused current row gets the Secondary fill; focus alone is a ring.
+      const auto foreground = keyboardFocused && selected ? ColorRole::OnSecondary
+          : selected                                      ? ColorRole::OnPrimary
+          : hovered                                       ? ColorRole::OnHover
+                                                          : ColorRole::OnSurfaceVariant;
       m_arrow->setColor(colorSpecFromRole(foreground));
       setGlyph(glyph);
       setText(info.status.empty() ? text : text + " · " + info.status);
@@ -65,15 +67,21 @@ public:
     const auto id = m_owner.m_model.rows()[index];
     const auto* entry = m_owner.m_model.entry(id);
     const auto glyph = m_owner.m_glyphs.find(id);
-    const bool keyboardFocused = m_owner.m_grid->focusArea()->focused() && m_owner.m_model.selection().focused == id;
+    // Focus shows only after keyboard input, like the lib controls.
+    const bool keyboardFocused = InputDispatcher::keyboardModality()
+        && m_owner.m_grid->focusArea()->focused()
+        && m_owner.m_model.selection().focused == id;
     auto& button = static_cast<TreeButton&>(tile);
     button.bind(
         m_owner.m_tree.row(id), entry->displayName(), glyph == m_owner.m_glyphs.end() ? "folder" : glyph->second,
-        m_owner.m_current == entry->navigationLocation(), hovered, keyboardFocused, m_owner.width()
+        m_owner.m_current && m_owner.m_current == m_owner.target(id), hovered, keyboardFocused, m_owner.width()
     );
   }
   std::string itemTooltip(std::size_t index) const override {
     const auto id = m_owner.m_model.rows()[index];
+    if (m_owner.m_unmounted.contains(id)) {
+      return i18n::tr("sidebar.drive.not-mounted");
+    }
     const auto info = m_owner.m_tree.row(id);
     return locationEditText(m_owner.m_model.entry(id)->location()) + (info.status.empty() ? "" : "\n" + info.status);
   }
@@ -107,9 +115,8 @@ public:
     const auto id = m_owner.m_model.rows()[index];
     if (m_expand) {
       (void)m_owner.m_tree.toggle(id);
-    } else if (m_owner.open) {
-      const auto target = m_owner.m_model.entry(id)->navigationLocation();
-      m_owner.open(target);
+    } else {
+      m_owner.activate(id);
     }
   }
   void onPointerCancel() override {
@@ -117,10 +124,7 @@ public:
     m_dragged = false;
   }
   void onSecondaryActivate(std::size_t index, float x, float y) override {
-    const auto bookmark = m_owner.bookmark(m_owner.m_model.rows()[index]);
-    if (bookmark && m_owner.context) {
-      m_owner.context(*bookmark, x, y);
-    }
+    m_owner.showContext(m_owner.m_model.rows()[index], x, y);
   }
 
 private:
@@ -176,6 +180,13 @@ luciole::SidebarTreeView::SidebarTreeView() : m_adapter(std::make_unique<Adapter
       changed();
     }
   });
+  grid->focusArea()->setOnKeyboardModalityChange([this] {
+    m_dirty = true;
+    markLayoutDirty();
+    if (changed) {
+      changed();
+    }
+  });
   addChild(std::move(grid));
   m_model.setChangedCallback([this] {
     m_dirty = true;
@@ -195,40 +206,48 @@ luciole::SidebarTreeView::SidebarTreeView() : m_adapter(std::make_unique<Adapter
 luciole::SidebarTreeView::~SidebarTreeView() {
   m_grid->focusArea()->setOnFocusGain({});
   m_grid->focusArea()->setOnFocusLoss({});
+  m_grid->focusArea()->setOnKeyboardModalityChange({});
   m_grid->focusArea()->setOnKeyDown({});
   m_grid->setAdapter(nullptr);
   m_model.setChangedCallback({});
   m_tree.setChangedCallback({});
 }
 void luciole::SidebarTreeView::setRoots(
-    const PinService& pins, const std::vector<Drive>& drives, bool showRecent, bool showNetwork, bool trashFull
+    const PinService& pins, std::span<const Drive> drives, bool showRecent, bool showNetwork, bool trashFull
 ) {
   DirectorySnapshot snapshot;
   snapshot.status = DirectoryStatus::Ready;
   std::vector<DirectoryEntry> entries;
-  std::map<std::string, EntryId> roots;
+  std::map<RootKey, EntryId> roots;
+  m_unmounted.clear();
   m_pinIndices.clear();
   m_glyphs.clear();
   m_pinCount = pins.bookmarks().size();
-  const auto addRoot = [&](const Location& target, const std::string& label, const std::string& glyph) {
-    const auto& uri = target.uri();
-    if (roots.contains(uri)) {
-      return;
+  const auto addRoot = [&](std::optional<Location> location, const std::string& label, const std::string& glyph,
+                           const std::string& driveKey = {}) {
+    const auto type = location ? FileType::Directory : FileType::Mountable;
+    const RootKey key{type, location ? location->uri() : driveKey};
+    if (const auto existing = roots.find(key); existing != roots.end()) {
+      return existing->second;
     }
-    const auto prior = m_rootIds.find(uri);
+    const auto prior = m_rootIds.find(key);
     const auto id = prior == m_rootIds.end() ? m_nextRoot++ : prior->second;
-    roots.emplace(uri, id);
+    roots.emplace(key, id);
     m_glyphs.emplace(id, glyph);
+    if (!location) {
+      m_unmounted.emplace(id, driveKey);
+    }
     DirectoryEntry entry{
         .id = id,
-        .place = target,
+        .place = location ? EntryPlace(std::move(*location)) : EntryPlace{},
         .name = {},
-        .type = FileType::Directory,
+        .type = type,
         .size = {},
         .modifiedSeconds = {},
     };
     entry.setDisplayName(label);
     entries.push_back(std::move(entry));
+    return id;
   };
   const auto recentAfter = showRecent ? pinBeforeRecent(pins.bookmarks()) : std::nullopt;
   if (showRecent && !recentAfter) {
@@ -236,36 +255,21 @@ void luciole::SidebarTreeView::setRoots(
   }
   for (std::size_t i = 0; i < pins.bookmarks().size(); ++i) {
     const auto& pin = pins.bookmarks()[i];
-    const auto prior = m_rootIds.find(pin.location.uri());
-    const auto id = prior == m_rootIds.end() ? m_nextRoot++ : prior->second;
-    roots.emplace(pin.location.uri(), id);
-    m_pinIndices.emplace(id, i);
     const auto known = std::ranges::find_if(pins.userPlaces(), [&](const auto& place) {
       return place.bookmark.location == pin.location;
     });
-    m_glyphs.emplace(
-        id,
-        !pin.iconName.empty()                  ? pin.iconName
-            : pin.location.isTrash()           ? (trashFull ? "trash-filled" : "trash")
-            : known == pins.userPlaces().end() ? "folder"
-                                               : known->glyphName
-    );
-    DirectoryEntry entry{
-        .id = id,
-        .place = pin.location,
-        .name = {},
-        .type = FileType::Directory,
-        .size = {},
-        .modifiedSeconds = {},
-    };
-    entry.setDisplayName(pin.label);
-    entries.push_back(std::move(entry));
+    const auto& glyph = !pin.iconName.empty() ? pin.iconName
+        : pin.location.isTrash()              ? (trashFull ? "trash-filled" : "trash")
+        : known == pins.userPlaces().end()    ? "folder"
+                                              : known->glyphName;
+    m_pinIndices.emplace(addRoot(pin.location, pin.label, glyph), i);
     if (recentAfter == i) {
       addRoot(Location::recent(), i18n::tr("sidebar.tree.recent"), "history");
     }
   }
   const auto addDriveRoot = [&](const Drive& drive) {
-    addRoot(drive.activation ? *drive.activation : *drive.root, drive.label, driveGlyph(drive));
+    // Configured automounts can be expanded explicitly, other unmounted volumes need Mount and Open.
+    addRoot(drive.activation ? drive.activation : drive.root, drive.label, driveGlyph(drive), drive.key);
   };
   for (const auto& drive : drives) {
     if (drive.kind != DriveKind::Network) {
@@ -305,14 +309,34 @@ void luciole::SidebarTreeView::prepare() {
       std::exchange(m_reveal, false)
   );
 }
-std::optional<luciole::Bookmark> luciole::SidebarTreeView::bookmark(EntryId id) const {
+std::optional<luciole::Location> luciole::SidebarTreeView::target(EntryId id) const {
   const auto* entry = m_model.entry(id);
-  return entry ? std::optional(Bookmark{entry->displayName(), entry->navigationLocation(), {}}) : std::nullopt;
+  return entry && !m_unmounted.contains(id) ? std::optional(entry->navigationLocation()) : std::nullopt;
+}
+std::optional<luciole::Bookmark> luciole::SidebarTreeView::bookmark(EntryId id) const {
+  const auto location = target(id);
+  return location ? std::optional(Bookmark{m_model.entry(id)->displayName(), *location, {}}) : std::nullopt;
+}
+void luciole::SidebarTreeView::activate(EntryId id) {
+  if (const auto drive = m_unmounted.find(id); drive != m_unmounted.end()) {
+    if (openDrive) {
+      openDrive(drive->second);
+    }
+  } else if (const auto location = target(id); location && open) {
+    open(*location);
+  }
+}
+void luciole::SidebarTreeView::showContext(EntryId id, float x, float y) {
+  if (const auto drive = m_unmounted.find(id); drive != m_unmounted.end()) {
+    if (driveContext) {
+      driveContext(drive->second, x, y);
+    }
+  } else if (const auto folder = bookmark(id); folder && context) {
+    context(*folder, x, y);
+  }
 }
 InputArea* luciole::SidebarTreeView::focusArea(const Location& location) {
-  const auto found = std::ranges::find_if(m_model.rows(), [&](EntryId id) {
-    return m_model.entry(id)->navigationLocation() == location;
-  });
+  const auto found = std::ranges::find_if(m_model.rows(), [&](EntryId id) { return target(id) == location; });
   if (found == m_model.rows().end()) {
     return nullptr;
   }
@@ -326,7 +350,7 @@ std::optional<luciole::Bookmark> luciole::SidebarTreeView::folderAt(float x, flo
 }
 std::optional<LayoutRect> luciole::SidebarTreeView::folderRect(const Location& location) const {
   for (std::size_t i = 0; i < m_model.rows().size(); ++i) {
-    if (m_model.entry(m_model.rows()[i])->navigationLocation() == location) {
+    if (target(m_model.rows()[i]) == location) {
       if (const auto rect = m_grid->itemRect(i)) {
         return rect;
       }
@@ -335,7 +359,7 @@ std::optional<LayoutRect> luciole::SidebarTreeView::folderRect(const Location& l
   return std::nullopt;
 }
 std::optional<std::size_t> luciole::SidebarTreeView::dropSlot(float x, float y) const {
-  if (!containsScenePoint(x, y) || folderAt(x, y)) {
+  if (!containsScenePoint(x, y) || m_grid->itemAtScene(x, y)) {
     return std::nullopt;
   }
   for (std::size_t i = 0; i < m_model.rows().size(); ++i) {
@@ -385,25 +409,21 @@ bool luciole::SidebarTreeView::key(std::uint32_t sym, std::uint32_t modifiers) {
     return false;
   }
   auto id = m_model.selection().focused.value_or(m_model.rows().front());
-  const auto bookmark = this->bookmark(id);
   if (luciole::keybindMatches(K::Validate, sym, modifiers)) {
-    if (open && bookmark) {
-      open(bookmark->location);
-    }
+    activate(id);
     return true;
   }
   if (luciole::keybindMatches(luciole::KeybindCommand::ContextMenu, sym, modifiers)) {
-    if (context && bookmark) {
-      const auto rect = folderRect(bookmark->location);
-      if (rect) {
-        context(*bookmark, rect->x + rect->width / 2, rect->y + rect->height / 2);
+    if (const auto row = m_model.rowOf(id)) {
+      if (const auto rect = m_grid->itemRect(*row)) {
+        showContext(id, rect->x + rect->width / 2, rect->y + rect->height / 2);
       }
     }
     return true;
   }
   if (luciole::keybindMatches(luciole::KeybindCommand::Rename, sym, modifiers) && m_pinIndices.contains(id)) {
-    if (rename && bookmark) {
-      rename(*bookmark);
+    if (const auto folder = bookmark(id); folder && rename) {
+      rename(*folder);
     }
     return true;
   }

@@ -27,17 +27,10 @@ The optional helpers are listed as optional dependencies; see [optional features
 
 ## Fedora
 
-[Terra](https://wiki.fyralabs.com/Terra) provides nightly builds:
+Luciole is available from [Terra](https://terrapkg.com):
 
 ```sh
-sudo dnf install luciole-nightly
-```
-
-Alternatively, the [`lemmy/favorites`](https://copr.fedorainfracloud.org/coprs/lemmy/favorites/) COPR repository provides development builds:
-
-```sh
-sudo dnf copr enable lemmy/favorites
-sudo dnf install luciole-git
+sudo dnf install luciole
 ```
 
 For Trash and network locations, install `gvfs` and the backends you need, such as `gvfs-smb`.
@@ -101,6 +94,58 @@ sudo apt install luciole
 ```
 
 The repository provides `amd64` and `arm64` packages only. For Trash and network locations, install `gvfs` and the backends you need, such as `gvfs-backends`.
+
+## Void Linux
+
+Luciole is provided by the third-party repository [`UniversalRepository`](https://universalrepo.pages.dev).
+
+### Install repository
+
+```sh
+echo 'repository=https://universalrepo.pages.dev/void' | sudo tee /etc/xbps.d/10-universalrepository.conf
+```
+
+### Sync and import the signing key
+
+```sh
+sudo xbps-install -S
+```
+
+### Install Luciole
+
+```sh
+sudo xbps-install -S luciole
+```
+
+## Gentoo
+
+Luciole is provided by the [GURU](https://wiki.gentoo.org/wiki/Project:GURU) repository as [`gui-apps/luciole`](https://codeberg.org/gentoo/guru/src/branch/master/gui-apps/luciole).
+
+### Install repository
+
+```sh
+sudo emerge app-eselect/eselect-repository
+sudo eselect repository enable guru
+sudo emerge --sync guru
+```
+
+### Install Luciole
+
+Accept the `~amd64` keyword, then install the latest release with `emerge`:
+
+```sh
+echo 'gui-apps/luciole ~amd64' | sudo tee /etc/portage/package.accept_keywords/luciole
+sudo emerge gui-apps/luciole
+```
+
+To build the latest commit, accept the live ebuild instead:
+
+```sh
+echo 'gui-apps/luciole **' | sudo tee /etc/portage/package.accept_keywords/luciole
+sudo emerge gui-apps/luciole
+```
+
+Releases are keyworded for `amd64` only. For Trash and network locations, enable the `gnome-base/gvfs` USE flags for the backends you need, such as `samba`. Portage lists the optional helpers after installation; see [optional features](#optional-features).
 
 ## NixOS
 

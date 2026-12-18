@@ -4,7 +4,9 @@ Move between folders with the location bar, history, search and the keyboard.
 
 ## Edit the location
 
-By default, the location bar shows clickable folder breadcrumbs. Double-click a breadcrumb or unused space, or press `Ctrl+L`, to edit the path. While you type a folder name, the rest of the first matching folder is filled in and selected: keep typing to narrow it, `Backspace` removes it, and `Tab`, `Right`, `End` or `Enter` accept it. `Escape` removes the suggestion; press it again to stop editing. `Tab` accepts a path completion when one is available.
+By default, the location bar shows clickable folder breadcrumbs. Double-click a breadcrumb or unused space, or press `Ctrl+L`, to edit the path. While you type a folder name, Luciole fills in and selects the rest of the first match. Keep typing to narrow it, press `Backspace` to remove it or press `Right`, `End` or `Enter` to accept it. `Escape` removes the suggestion. Press it again to stop editing.
+
+Click a folder in the suggestions to open it, or use `Up` and `Down` to choose one and press `Enter`. Press `Tab` to fill in the path and keep editing.
 
 Type or paste the path of a file and press `Enter` to open its folder with that file selected. This also works in the file picker.
 
@@ -37,6 +39,7 @@ Right-click a single search or filter result and choose **Show in Containing Fol
 | --- | --- |
 | Back / Forward | `Alt+Left` / `Alt+Right` |
 | Parent folder | `Alt+Up` or `Backspace` |
+| Open selected item | `Enter` or `Alt+Down` |
 | Home | `Alt+Home` |
 | Edit location | `Ctrl+L` |
 | Focus search | `Ctrl+F` |

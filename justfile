@@ -20,7 +20,7 @@ configure m=mode install_prefix=prefix:
         release) args=(--buildtype=release -Db_lto=true) ;;
         asan) args=(--buildtype=debug -Db_sanitize=address,undefined) ;;
     esac
-    args+=(--prefix "$2" -Dpkg_config_path={{ quote(pkg-config-path) }})
+    args+=(--prefix "$2" -Dpkg_config_path={{ quote(pkg-config-path) }} -Dwerror=true)
     if [[ -f "build-$1/meson-private/coredata.dat" ]]; then
         args+=(--reconfigure)
     fi
@@ -52,6 +52,20 @@ _option m name:
 [arg("m", pattern="debug|release|asan")]
 build m=mode: (_ensure-configured m)
     meson compile -C "build-$1" luciole
+
+# Optimized build of everything, tests included, with warnings as errors: GCC's flow-based warnings
+# (-Wmaybe-uninitialized, -Wstringop-*, -Warray-bounds) only fire when optimizing, and tests are not built in
+# release, so this is the only build that sees optimized test code. No LTO, for speed. Uses its own
+# build-warnings directory and leaves compile_commands.json alone.
+warnings:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    args=(--buildtype=release -Dtests=enabled -Dwerror=true -Dpkg_config_path={{ quote(pkg-config-path) }})
+    if [[ -f build-warnings/meson-private/coredata.dat ]]; then
+        args+=(--reconfigure)
+    fi
+    meson setup build-warnings "${args[@]}"
+    ninja -C build-warnings
 
 [arg("m", pattern="debug|release|asan")]
 run m=mode: (build m)
@@ -164,12 +178,20 @@ format-nix-check:
     just _files nix | xargs -0 -r nixfmt --check
 
 [arg("m", pattern="debug|release|asan")]
-_clang_tidy m=mode: (_ensure-configured m)
-    meson compile -C "build-$1" luciole
-    run-clang-tidy -quiet -p "build-$1" -j "$(nproc)" -warnings-as-errors='*' -header-filter="$(realpath .)/src/.*|^\.\./src/.*" "$(realpath .)/src/.*"
+_generated-headers m=mode: (_ensure-configured m)
+    # clang-tidy needs the generated headers, not a build.
+    ninja -C "build-$1" $(ninja -C "build-$1" -t targets all | sed -n 's/^\([^:]*\.h\): CUSTOM_COMMAND.*/\1/p')
 
-[arg("m", pattern="debug|release|asan")]
-lint m=mode: (_clang_tidy m) lint-python lint-prose
+# clang-tidy over src/ and tests/, or only the given files: `just lint`, `just lint src/main.cpp`. Another build
+# directory is `mode=`, as in `just mode=asan lint`. Files go through run-clang-tidy, one process each: a single
+# clang-tidy process over several files applies the last file's .clang-tidy to all of them.
+lint *files: (_generated-headers mode)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pattern="$(realpath src)/.*|$(realpath tests)/.*\.cpp"
+    if (($# > 0)); then pattern="$(realpath -e -- "$@" | sed 's/[.]/\\./g' | paste -sd'|')"; fi
+    run-clang-tidy -quiet -p "build-{{ mode }}" -j "$(nproc)" -warnings-as-errors='*' "^($pattern)$"
+    just lint-python lint-prose
 
 lint-nix:
     just _files nix | xargs -0 -r -n1 statix check
@@ -254,7 +276,7 @@ test-workflows:
 [arg("m", pattern="debug|release|asan")]
 fix m=mode: (_ensure-configured m)
     meson compile -C "build-$1" luciole
-    run-clang-tidy -quiet -p "build-$1" -j "$(nproc)" -fix -header-filter='(\.\./)?src/.*' "$(realpath src)/.*"
+    run-clang-tidy -quiet -p "build-$1" -j "$(nproc)" -fix "$(realpath src)/.*"
     just format-code
 
 [arg("m", pattern="debug|release|asan")]

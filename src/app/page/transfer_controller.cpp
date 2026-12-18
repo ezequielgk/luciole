@@ -110,7 +110,9 @@ void TransferController::paste(
       return;
     }
     if (!selection) {
-      if (m_page.clipboard().hasImage() && !luciole::transferDeviceDestination(destination)) {
+      if (m_page.clipboard().hasImage()
+          && !luciole::transferDeviceDestination(destination)
+          && !destination.uri().starts_with("afc:")) {
         // No file URIs: the clipboard may still hold an image to save as a new file.
         pasteImage(request, scope, std::move(destination));
         return;
@@ -136,6 +138,9 @@ void TransferController::paste(
     const auto job = startPayloadTransfer(
         selection->payload, destination, cut ? luciole::TransferAction::Move : luciole::TransferAction::Copy
     );
+    if (job && job->kind() == JobKind::Transfer) {
+      m_pasteContexts.emplace(job->id(), m_page.browser().contextSerial());
+    }
     if (cut) {
       if (job) {
         finishMove(*job, std::move(*selection));
@@ -268,6 +273,8 @@ void TransferController::trashDrop(
     finish(false);
     return;
   }
+  // whenFinished waits through preparation; only a drop whose every item reached Trash acknowledges success, and
+  // source removal belongs to the Trash backend.
   job->whenFinished([finish = std::move(finish)](OperationJob& done) {
     const auto& snapshot = done.service<luciole::TrashService>().snapshot();
     finish(
@@ -633,6 +640,20 @@ void TransferController::transferChanged(OperationJob& job) {
     return;
   }
   const auto& results = transfers.results();
+  auto& browser = m_page.browser();
+  const auto context = m_pasteContexts.extract(job.id());
+  if (!context.empty() && job.historyReplay() == HistoryReplay::None && context.mapped() == browser.contextSerial()) {
+    std::vector<luciole::Location> reveal;
+    const auto& folder = browser.model().snapshot().location;
+    for (const auto& result : results) {
+      if (arrived(result) && result.destination && folder && result.destination->parent() == folder) {
+        reveal.push_back(*result.destination);
+      }
+    }
+    if (!reveal.empty()) {
+      m_page.revealOnReload(std::move(reveal));
+    }
+  }
   const auto done = std::ranges::count_if(results, arrived);
   std::string message = transfers.action() == luciole::TransferAction::Copy ? i18n::trp("transfer.toast.copied", done)
       : transfers.action() == luciole::TransferAction::Link                 ? i18n::trp("transfer.toast.linked", done)
@@ -649,7 +670,7 @@ void TransferController::transferChanged(OperationJob& job) {
     );
   }
   m_page.setActionMessage(std::move(message));
-  m_page.browser().refresh();
+  browser.refresh();
 }
 
 void TransferController::syncConflict() {

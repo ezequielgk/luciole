@@ -31,24 +31,41 @@ namespace {
     std::optional<luciole::MountConfiguration> systemMount = std::nullopt;
   };
 
-  std::string identifier(GVolume* volume) {
-    // The block device comes first: UUIDs repeat across cloned disks and copies of one ISO image.
+  using VolumeOwners = std::map<std::string, GVolume*>;
+
+  std::string preferredVolumeKey(GVolume* volume) {
+    // Prefer the block device. Clones may share a UUID even when neither has a device path.
     for (const auto* kind :
          {G_VOLUME_IDENTIFIER_KIND_UNIX_DEVICE, G_VOLUME_IDENTIFIER_KIND_UUID, G_VOLUME_IDENTIFIER_KIND_NFS_MOUNT}) {
       if (const luciole::GString value(g_volume_get_identifier(volume, kind)); value) {
-        return value.get();
+        return std::string("volume:") + value.get();
       }
     }
-    static const GQuark kFallbackIdQuark = g_quark_from_static_string("luciole-drive-fallback-id");
+    return {};
+  }
+
+  std::string volumeKey(GVolume* volume, VolumeOwners& owners) {
+    // Keep a disambiguated key when its neighbor disappears, but accept a newly reported device path.
+    struct Fallback {
+      std::string preferred;
+      std::string key;
+    };
+    static const GQuark kFallbackQuark = g_quark_from_static_string("luciole-drive-fallback-key");
     static std::atomic<std::uint64_t> nextFallbackId{1};
-    auto* id = static_cast<std::uint64_t*>(g_object_get_qdata(G_OBJECT(volume), kFallbackIdQuark));
-    if (id == nullptr) {
-      id = new std::uint64_t(nextFallbackId.fetch_add(1, std::memory_order_relaxed));
-      g_object_set_qdata_full(
-          G_OBJECT(volume), kFallbackIdQuark, id, +[](gpointer data) { delete static_cast<std::uint64_t*>(data); }
-      );
+    auto preferred = preferredVolumeKey(volume);
+    const auto* fallback = static_cast<const Fallback*>(g_object_get_qdata(G_OBJECT(volume), kFallbackQuark));
+    if (fallback && fallback->preferred == preferred) {
+      return fallback->key;
     }
-    return std::format("object:{}", *id);
+    if (!preferred.empty() && owners.try_emplace(preferred, volume).first->second == volume) {
+      return preferred;
+    }
+    auto key = std::format("volume-object:{}", nextFallbackId.fetch_add(1, std::memory_order_relaxed));
+    g_object_set_qdata_full(
+        G_OBJECT(volume), kFallbackQuark, new Fallback{std::move(preferred), key},
+        +[](gpointer data) { delete static_cast<Fallback*>(data); }
+    );
+    return key;
   }
 
   std::string_view uriScheme(const luciole::Location& location) {
@@ -303,11 +320,11 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
     );
   }
 
-  void add(Handle handle) {
+  void add(Handle handle, VolumeOwners& owners) {
     Drive drive;
     GMount* mount = handle.mount.get();
     if (handle.volume) {
-      drive.key = "volume:" + identifier(handle.volume.get());
+      drive.key = volumeKey(handle.volume.get(), owners);
       const GString name(g_volume_get_name(handle.volume.get()));
       drive.label = name ? name.get() : i18n::tr("mounts.drive.volume-fallback");
       if (!mount) {
@@ -375,7 +392,8 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
             : configuredEntry        ? std::string_view(configuredEntry->source)
                                      : std::string_view{},
         .hasDevice = device != nullptr,
-        .removable = isRemovableDrive(device)
+        .removable = (mountedEntry && mountedEntry->removable)
+            || isRemovableDrive(device)
             || canEjectVolume(handle.volume.get())
             || (mount != nullptr && g_mount_can_eject(mount) != FALSE),
     });
@@ -404,6 +422,14 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
   void refresh() {
     auto previous = std::move(drives);
     drives.clear();
+    GList* volumes = g_volume_monitor_get_volumes(monitor.get());
+    // Reserve surviving volumes' keys before a newly attached clone can claim one in enumeration order.
+    VolumeOwners owners;
+    for (const auto& [key, handle] : handles) {
+      if (handle.volume && !handle.systemMount && g_list_find(volumes, handle.volume.get())) {
+        owners.emplace(key, handle.volume.get());
+      }
+    }
     handles.clear();
     addRoot();
     std::map<std::string, Handle> systemHandles;
@@ -416,7 +442,6 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
       });
       return owned ? std::optional(location.uri()) : std::nullopt;
     };
-    GList* volumes = g_volume_monitor_get_volumes(monitor.get());
     for (GList* item = volumes; item != nullptr; item = item->next) {
       GioPtr<GVolume> volume(G_VOLUME(item->data));
       GioPtr<GMount> mount(g_volume_get_mount(volume.get()));
@@ -426,7 +451,7 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
               std::move(*uri), Handle{.volume = std::move(volume), .mount = std::move(mount), .device = nullptr}
           );
         } else if (!boundDirectory(mount.get())) {
-          add({.volume = std::move(volume), .mount = std::move(mount), .device = nullptr});
+          add({.volume = std::move(volume), .mount = std::move(mount), .device = nullptr}, owners);
         }
         continue;
       }
@@ -457,7 +482,7 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
       if (matchesSource || matchesUnmountedNetwork) {
         continue;
       }
-      add({.volume = std::move(volume), .mount = nullptr, .device = nullptr});
+      add({.volume = std::move(volume), .mount = nullptr, .device = nullptr}, owners);
     }
     g_list_free(volumes);
     GList* mounts = g_volume_monitor_get_mounts(monitor.get());
@@ -472,7 +497,7 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
           continue;
         }
         if (!boundDirectory(mount.get())) {
-          add({.volume = nullptr, .mount = std::move(mount), .device = nullptr});
+          add({.volume = nullptr, .mount = std::move(mount), .device = nullptr}, owners);
         }
       }
     }
@@ -505,8 +530,9 @@ struct luciole::DriveMonitor::State : std::enable_shared_from_this<State> {
            .kind = DriveKind::Network}
       );
     }
+    mergeRemovableMounts(drives, systemMounts.mountedFilesystems(), systemMounts.configuredFilesystems());
     // Group Local -> Removable -> Network, keeping surviving rows in their prior order within each section; root stays
-    // first. Each prior slot matches once so duplicate keys (cloned UUIDs) keep their interleaved order.
+    // first. Each prior slot matches once.
     struct RankedDrive {
       Drive drive;
       std::uint8_t kind = 0;
@@ -651,6 +677,7 @@ void luciole::DriveMonitor::refreshUsage() {
     }
   };
   for (const auto& drive : m_state->drives) {
+    // Querying an automount's usage would keep the share active and stop idle expiry.
     if (drive.activation || !drive.root || !m_state->usagePending.insert(drive.key).second) {
       continue;
     }
@@ -1074,6 +1101,40 @@ void luciole::DriveMonitor::remove(const std::string& key, std::function<void(Dr
         request.release()
     );
     break;
+  }
+}
+
+void luciole::mergeRemovableMounts(
+    std::vector<Drive>& drives, std::span<const MountedFilesystem> mounted,
+    std::span<const ConfiguredFilesystem> configured
+) {
+  for (const auto& entry : mounted) {
+    if (!entry.removableFallback) {
+      continue;
+    }
+    const auto root = Location::fromPath(entry.path);
+    if (std::ranges::contains(drives, root, &Drive::root)) {
+      continue;
+    }
+    // Some volume monitors expose the block volume without attaching its system-managed mount.
+    if (const auto volume = std::ranges::find(drives, "volume:" + entry.source, &Drive::key); volume != drives.end()) {
+      if (!volume->root) {
+        volume->root = root;
+        volume->kind = DriveKind::Removable;
+        volume->glyph = "device-usb";
+      }
+      continue;
+    }
+    const auto* config = configuredFilesystemFor(entry.path, {}, {}, configured);
+    drives.push_back({
+        .key = "mount:" + root.uri(),
+        .label = config ? config->label : root.displayName().value_or(entry.path),
+        .glyph = "device-usb",
+        .root = root,
+        .usage = std::nullopt,
+        .iconName = {},
+        .kind = DriveKind::Removable,
+    });
   }
 }
 

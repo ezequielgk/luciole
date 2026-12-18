@@ -1,9 +1,11 @@
 #pragma once
 
+#include "browser/job_routing.h"
 #include "fs/location.h"
 #include "render/scene/node.h"
 #include "ui/controls/archive_view.h"
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,6 +20,7 @@ namespace luciole {
 struct KeyboardEvent;
 class OperationJob;
 class PageContext;
+class DragDropController;
 class Renderer;
 class WaylandConnection;
 
@@ -25,7 +28,8 @@ class WaylandConnection;
 class ArchiveController {
 public:
   ArchiveController(
-      PageContext& page, luciole::FileLauncher& launcher, luciole::FileIconCache& icons, WaylandConnection& connection
+      PageContext& page, luciole::FileLauncher& launcher, luciole::FileIconCache& icons, WaylandConnection& connection,
+      DragDropController& dragDrop
   );
   ~ArchiveController();
 
@@ -46,6 +50,13 @@ public:
   void refreshFormatting();
   // Keyboard hook in BrowserPage::keyboard(): handles every key while the archive browser is shown.
   bool key(const KeyboardEvent& event);
+  // Back and Forward keybinds and mouse buttons: folder history first; with none left, Back returns to the parent
+  // archive, or closes the browser at the outermost archive.
+  void navigateHistory(bool back);
+  // True while Forward in the folder view can reopen the archive that Back closed: until the page navigates.
+  bool canReenter() const;
+  // Reopens that archive at the folder and history it was left with.
+  void reenter();
   // Layout hook in BrowserPage::prepareFrame().
   void layout(Renderer& renderer, LayoutRect bounds);
 
@@ -53,10 +64,13 @@ private:
   luciole::Location containingFolder(const luciole::Location& source) const;
   luciole::Location destination(const luciole::Location& source) const;
   void openNested(luciole::ArchiveMember member);
+  void startDrag(std::vector<std::string> selected);
   void visit(std::size_t index);
   void openDialog(std::vector<luciole::Location> sources, std::vector<std::string> selected, bool compress);
-  bool
-  extract(const luciole::Location& source, const luciole::Location& destination, std::vector<std::string> selected);
+  bool extract(
+      const luciole::Location& source, const luciole::Location& destination, std::vector<std::string> selected,
+      bool selectOutput = false
+  );
   // The job the archive browser shows: the newest running archive job of the page, else its own.
   OperationJob* shown() const;
   void deferClose();
@@ -66,8 +80,11 @@ private:
     std::uint64_t job, request;
   };
   std::optional<PasswordDialog> m_passwordDialog;
+  std::optional<luciole::JobId> m_dragJob;
+  std::optional<luciole::FileError> m_dragError;
 
   PageContext& m_page;
+  std::map<luciole::JobId, std::uint64_t> m_extractContexts;
   // The archive browser's job: reads the catalog and opens members. Compress and extract jobs are separate.
   std::shared_ptr<OperationJob> m_browser;
   std::shared_ptr<OperationJob> m_rootBrowser;
@@ -79,10 +96,17 @@ private:
   };
   std::vector<Frame> m_frames;
   std::optional<luciole::ArchiveMember> m_pendingMember;
+  struct Reentry {
+    luciole::Location source;
+    ArchiveView::Position position;
+    std::uint64_t context = 0;
+  };
+  std::optional<Reentry> m_reentry;
   bool m_restorePosition = false;
   luciole::FileLauncher& m_launcher;
   luciole::FileIconCache& m_icons;
   WaylandConnection& m_connection;
+  DragDropController& m_dragDrop;
   ArchiveView* m_view = nullptr;
   bool m_wanted = false;
   bool m_dirty = false;

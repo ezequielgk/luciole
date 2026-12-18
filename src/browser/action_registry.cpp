@@ -105,7 +105,7 @@ namespace {
       return unavailable("actions.folder.needs-supported");
     }
     // A pasted image is saved through local files only.
-    if (transferDeviceDestination(*r.folder) && !c.clipboardHasFiles) {
+    if ((transferDeviceDestination(*r.folder) || r.folder->uri().starts_with("afc:")) && !c.clipboardHasFiles) {
       return unavailable("actions.clipboard.image-not-local");
     }
     if (c.model.snapshot().metadata.access.write == false || c.model.snapshot().metadata.filesystem.readOnly == true) {
@@ -130,9 +130,10 @@ namespace {
       }
     }
     if (!all(c, r, [&](const DirectoryEntry& entry) {
-          return entry.location().nativePath().has_value() || (rename && single(r) && entry.location().isAdmin());
+          return rename ? entry.location().nativePath().has_value() || (single(r) && entry.location().isAdmin())
+                        : luciole::trashAvailable(entry);
         })) {
-      return unavailable("actions.operation.native-only");
+      return unavailable(rename ? "actions.operation.native-only" : "actions.operation.provider-denied");
     }
     if (!rename && (!ready(c) || r.targets.size() > 4096)) {
       return unavailable("actions.selection.too-many");
@@ -707,17 +708,7 @@ namespace {
                return state;
              }
              return require(
-                 ready(c)
-                     && r.targets.size() <= 4096
-                     && all(
-                         c, r,
-                         [](const DirectoryEntry& entry) {
-                           const auto location = entry.location();
-                           return (location.isNative() || location.isAdmin())
-                               && location.parent().has_value()
-                               && entry.access.remove != false;
-                         }
-                     ),
+                 ready(c) && r.targets.size() <= 4096 && all(c, r, luciole::permanentDeletionEligible),
                  "actions.trash.needs-deletable"
              );
            }},
@@ -971,6 +962,11 @@ namespace {
                  "actions.app.disk-usage-remote"
              );
            }},
+      {.action = A::NewTab, .labelKey = "actions.menu.new-tab", .glyph = "plus", .keybind = K::NewTab},
+      {.action = A::NewWindow, .labelKey = "actions.menu.new-window", .glyph = "device-desktop", .keybind = K::NewWindow},
+      {.action = A::SplitView, .labelKey = "actions.menu.split-view", .glyph = "columns", .keybind = K::SplitView},
+      {.action = A::CloseWindow, .labelKey = "actions.menu.close-window", .glyph = "x", .keybind = K::CloseWindow},
+      {.action = A::ClosePane, .labelKey = "actions.menu.close-pane", .glyph = "layout-sidebar-right", .keybind = K::ClosePane},
       {.action = A::KeyboardShortcuts,
        .labelKey = "actions.app.keyboard-shortcuts",
        .glyph = "keyboard",
@@ -1117,6 +1113,11 @@ bool luciole::chooserAction(BrowserAction action) {
   case A::OpenAdmin:
   case A::OpenCurrentAdmin:
   case A::LeaveAdmin:
+  case A::NewTab:
+  case A::NewWindow:
+  case A::SplitView:
+  case A::CloseWindow:
+  case A::ClosePane:
   case A::DiskUsage:
     return false;
   }
@@ -1186,6 +1187,11 @@ bool luciole::recentAction(BrowserAction action) {
   case A::Undo:
   case A::Redo:
   case A::Operations:
+  case A::NewTab:
+  case A::NewWindow:
+  case A::SplitView:
+  case A::CloseWindow:
+  case A::ClosePane:
   case A::LeaveAdmin:
   case A::KeyboardShortcuts:
   // These read the file and write beside it or run from its folder, never in Recent.
@@ -1223,9 +1229,20 @@ bool luciole::recentAction(BrowserAction action) {
   return false;
 }
 
-std::vector<luciole::BrowserAction> luciole::itemMenuDeletionActions(bool inTrash, bool showPermanentDeletion) {
+bool luciole::selectionNeedsPermanentDeletion(const DirectoryModel& model, const ActionRequest& request) {
+  return std::ranges::any_of(request.targets, [&](const auto& target) {
+    const auto* entry = model.entry(target.id);
+    return entry && !trashAvailable(*entry);
+  });
+}
+
+std::vector<luciole::BrowserAction>
+luciole::itemMenuDeletionActions(bool inTrash, bool showPermanentDeletion, bool permanentOnly) {
   if (inTrash) {
     return {A::Restore, A::DeletePermanently};
+  }
+  if (permanentOnly) {
+    return {A::DeletePermanently};
   }
   if (showPermanentDeletion) {
     return {A::Trash, A::DeletePermanently};

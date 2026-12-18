@@ -47,7 +47,7 @@ Chords use key names such as `Return`, `Escape`, `Tab`, `space`, `BackSpace`, `D
 | Toggle Sidebar | `F9` | `toggle_sidebar` |
 | Toggle Preview | `F8` | `toggle_preview` |
 | Quick Preview | `space` | `quick_preview` |
-| Open | `Return` | `open` |
+| Open | `Return` / `Alt+Down` | `open` |
 | Administrator Access | `Alt+Shift+Return` | `administrator_access` |
 | Open in New Tab | `Ctrl+Return` | `open_in_new_tab` |
 | Open in New Tab in Background | `Ctrl+Shift+Return` | `open_in_new_tab_background` |
@@ -62,7 +62,7 @@ Chords use key names such as `Return`, `Escape`, `Tab`, `space`, `BackSpace`, `D
 | Copy Path | `Ctrl+Alt+C` | `copy_target_path` |
 | Copy URI | `Ctrl+Alt+U` | `copy_target_uri` |
 | Paste | `Ctrl+V` | `paste` |
-| Move to Trash | `Delete` | `trash` |
+| Move to Trash (or confirmed Delete Permanently if unavailable) | `Delete` | `trash` |
 | Delete Permanently | `Shift+Delete` | `delete_permanently` |
 | Properties | `Alt+Return` | `properties` |
 | Open Terminal | `F4` | `terminal` |
@@ -124,4 +124,4 @@ Chords use key names such as `Return`, `Escape`, `Tab`, `space`, `BackSpace`, `D
 | Move Up One Page | `Page_Up` | `move_page_up` |
 | Move Down One Page | `Page_Down` | `move_page_down` |
 
-The archive viewer follows `cancel`, `focus_next`, `focus_previous`, `move_up`, `move_down`, `move_first`, `move_last`, `move_page_up`, `move_page_down`, `select_all`, `parent_folder`, `up` and `open`. `quit` works everywhere, including with a menu open. `select_tab_9` always selects the last tab, and every `Escape` handler also follows `cancel`.
+The archive viewer follows `cancel`, `back`, `forward`, `focus_next`, `focus_previous`, `move_up`, `move_down`, `move_first`, `move_last`, `move_page_up`, `move_page_down`, `select_all`, `parent_folder`, `up` and `open`. `quit` works everywhere, including with a menu open. `select_tab_9` always selects the last tab, and every `Escape` handler also follows `cancel`.

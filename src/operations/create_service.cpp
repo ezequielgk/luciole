@@ -23,21 +23,21 @@ namespace {
   struct TemplateSource {
     luciole::DocumentTemplate source;
     luciole::Fd file;
-    explicit TemplateSource(luciole::DocumentTemplate source)
-        : source(std::move(source)), file(
-                                         luciole::checkedFd(
-                                             ::open(
-                                                 this->source.location.nativePath().value_or("").c_str(),
-                                                 O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
-                                             )
-                                         )
-                                     ) {
+    explicit TemplateSource(luciole::DocumentTemplate source) : source(std::move(source)), file(openFile()) {
       requireCurrent();
     }
-    void requireCurrent() const {
-      const auto current = luciole::checkedFd(
-          ::open(source.location.nativePath().value_or("").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+    // Only an entry captured as a linked template follows its final link; ordinary templates still refuse one.
+    luciole::Fd openFile() const {
+      return luciole::checkedFd(
+          ::open(
+              source.location.nativePath().value_or("").c_str(),
+              O_RDONLY | O_CLOEXEC | O_NONBLOCK | (source.symlink ? 0 : O_NOFOLLOW)
+          )
       );
+    }
+    // Both the held file and a fresh open through the path must match the captured target, so a retargeted link fails.
+    void requireCurrent() const {
+      const auto current = openFile();
       if (luciole::templateRevision(luciole::statFd(current.get())) != source.revision
           || luciole::templateRevision(luciole::statFd(file.get())) != source.revision) {
         luciole::throwFileError(luciole::FileErrorKind::Changed, i18n::tr("create.service.template-changed-reopen"));

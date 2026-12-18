@@ -1,8 +1,11 @@
 #pragma once
 
+#include "fs/cancel_token.h"
 #include "fs/location.h"
 
 #include <cstdint>
+#include <filesystem>
+#include <set>
 #include <string_view>
 
 namespace luciole {
@@ -14,7 +17,15 @@ namespace luciole {
   std::optional<unsigned> splitZipPart(const Location& location);
   // mime is the provider's content type; empty when unknown.
   bool isSupportedArchive(const Location& location, std::string_view mime);
+  // Blocking check for a native launch target. Only regular files can be browsed as archives.
+  bool isArchiveFile(const Location& location, const CancelToken& token);
   // The decompressed name of a single compressed file such as dump.sql.gz; never a compressed TAR.
   std::optional<std::string> compressedFileName(const Location& location);
   std::string archiveFolderName(const Location& location);
+  // A folder being created in `parent` cannot take a name that any lstat-visible non-directory already holds, so the
+  // name steps past those; an existing directory is left to the transfer's own conflict gate.
+  // `reserved` lists outputs already claimed by the same operation and receives the name that is returned.
+  std::string uniqueOutputName(
+      const std::filesystem::path& parent, const std::string& name, std::set<std::filesystem::path>* reserved = nullptr
+  );
 } // namespace luciole

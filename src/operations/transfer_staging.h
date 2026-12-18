@@ -17,7 +17,7 @@
 #include <vector>
 
 // Staged publication of transfer items: each item is copied into a private folder
-// beside its destination, verified, and only then renamed into place. Merges recurse
+// beside its destination, verified, and only then published. Merges recurse
 // into per-child commits.
 namespace luciole {
   class CopyEffect;
@@ -51,6 +51,7 @@ namespace luciole::transfer {
     // The node's outcome once its source is removed.
     TransferOutcome outcome = TransferOutcome::Moved;
     std::shared_ptr<const CopiedMoveEffect> proof;
+    std::optional<Tree> output;
   };
   // Cross-filesystem moves sync the destination filesystem once per this many items, not once per item.
   constexpr std::size_t kMoveSyncBatch = 64;
@@ -82,6 +83,8 @@ namespace luciole::transfer {
     std::function<void()> onRenameFallback;
     bool allowMerge = true;
     OperationHistory* operationHistory = nullptr;
+    std::optional<OperationHistory> linkedCopyHistory;
+    std::size_t linkedCopies = 0;
     std::optional<Location> exactTarget;
     std::size_t mergedItems = 0;
     // Owned by flushMoves(); nodes outlive the job's final flush.
@@ -137,6 +140,7 @@ namespace luciole::transfer {
   // Scopes destination pacing and async cancelled-stage handoff around one copyTree() call.
   class PacingScope {
   public:
+    PacingScope(Work& work, Writeback::Volume& volume);
     PacingScope(Work& work, Stage& stage, Writeback::Volume& volume);
     ~PacingScope();
     PacingScope(const PacingScope&) = delete;
@@ -144,7 +148,7 @@ namespace luciole::transfer {
 
   private:
     CopyWork& m_work;
-    Stage& m_stage;
+    Stage* m_stage = nullptr;
     std::size_t m_previousPaceLimit;
     bool* m_previousRangeSyncUnsupported;
     const WritebackOps* m_previousOps;

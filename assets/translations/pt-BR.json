@@ -61,7 +61,7 @@
       "needs-native": "Abrir uma pasta nativa disponível primeiro.",
       "needs-open": "Abrir pasta primeiro.",
       "needs-phone-storage": "Abrir um armazenamento no telefone primeiro.",
-      "needs-supported": "Abrir uma pasta local disponível ou remota suportada primeiro.",
+      "needs-supported": "Primeiro, abra uma pasta local disponível, uma pasta no dispositivo ou uma pasta remota compatível.",
       "normal-access": "Retornar para Acesso Normal",
       "open-admin": "Abrir como Administrador",
       "open-individually": "Abrir pastas individualmente.",
@@ -79,6 +79,7 @@
       "add-separator": "Adicionar Separador Abaixo",
       "change-icon": "Mudar Ícone...",
       "close-pane": "Fechar Painel",
+      "close-window": "Fechar Janela",
       "copy-location": "Copiar Localização",
       "copy-other-pane": "Copiar para Outro Painel",
       "empty-trash": "Esvaziar Lixeira...",
@@ -109,6 +110,7 @@
       "reset-column-visibility": "Redefinir Visibilidade de Coluna",
       "reset-column-width": "Redefinir Largura de Coluna",
       "reset-column-widths": "Redefinir Largura de Todas Colunas",
+      "search-field": "Campo de Busca",
       "separator-missing": "Este separador não está mais disponível.",
       "show-all-columns": "Mostrar Todas Colunas",
       "sibling-folders": "Pastas Relacionadas",
@@ -207,7 +209,7 @@
       "label": "Seleção...",
       "listing-unavailable": "A listagem não está disponível para seleção.",
       "metadata-missing": "Metadados do item estão indisponíveis. Atualize e tente novamente.",
-      "needs-accessible": "Selecione arquivos ou pastas locais acessíveis ou remotas suportadas que não estejam na Lixeira.",
+      "needs-accessible": "Selecione arquivos ou pastas locais acessíveis, do dispositivo ou remotos compatíveis que não estejam na Lixeira.",
       "needs-item": "Selecionar um item primeiro.",
       "needs-link": "Selecionar um link.",
       "needs-local-idle": "Selecione uma pasta local e aguarde as operações de arquivo finalizarem.",
@@ -240,7 +242,7 @@
       "empty": "Esvaziar Lixeira...",
       "loading": "Aguarde até a Lixeira terminar de carregar.",
       "move": "Mover para Lixeira",
-      "needs-deletable": "Selecione itens nativos excluíveis fora da Lixeira.",
+      "needs-deletable": "Selecione os itens que podem ser excluídos em um local compatível.",
       "needs-trashed": "Selecione itens diretamente na Lixeira primeiro.",
       "origin-unavailable": "A localização original está indisponível.",
       "origin-unavailable-some": "A localização original está indisponível para um ou mais itens selecionados.",
@@ -482,6 +484,7 @@
       "command-required": "Arquivos 7z e RAR criptografados exigem que o comando 7-Zip (7zz ou 7z) esteja instalado.",
       "encrypted-links-unsupported": "Metadados de links 7z criptografados ainda não são suportados.",
       "extract-limit": "O comando 7-Zip não pôde extrair este arquivo compactado dentro de seus limites.",
+      "header-invalid": "O cabeçalho 7z está danificado ou incompleto.",
       "header-unlock-failed": "Não foi possível desbloquear o cabeçalho 7z.",
       "listing-invalid": "O comando 7-Zip retornou uma listagem inválida.",
       "members-unlock-failed": "Não foi possível desbloquear os membros 7z selecionados.",
@@ -893,6 +896,7 @@
     },
     "kind": {
       "archive": "Operação de arquivamento",
+      "archive-drag": "Preparar arrasto do arquivo compactado",
       "batch-rename": "Renomear em lote",
       "copy": "Copiar arquivos",
       "create-document": "Criar documento",
@@ -1477,8 +1481,10 @@
     "panel": {
       "calculating": "Calculando…",
       "close": "Fechar visualização",
+      "collapse-text-preview": "Esconder previsão de texto",
       "contents": "Conteúdo",
       "empty": "Selecione um item para visualizar",
+      "expand-text-preview": "Expandir previsão de texto",
       "file-size": "Tamanho do Arquivo",
       "open-with": "Abrir Com…",
       "partial": "Resultado parcial",
@@ -1867,6 +1873,7 @@
       "column-view": "Visualização em colunas",
       "column-widths": "Largura das colunas",
       "context-menus": "Menus de contexto",
+      "dates-times": "Datas e Horas",
       "deletion-drives": "Exclusão e unidades",
       "files": "Arquivos",
       "generation": "Geração",
@@ -1916,7 +1923,7 @@
       "label": "Menus de Contexto Compactos"
     },
     "confirm-deletion": {
-      "hint": "Perguntar antes de excluir sem a Lixeira; Esvaziar Lixeira sempre pergunta",
+      "hint": "Perguntar antes da exclusão definitiva; se a Lixeira não estiver disponível e ao esvaziar a Lixeira, sempre perguntar",
       "label": "Confirmar Exclusão Permanente"
     },
     "confirm-removal": {
@@ -1926,6 +1933,13 @@
     "corner-radius": {
       "hint": "Escala cada canto arredondado",
       "label": "Arredondamento dos Cantos"
+    },
+    "date-format": {
+      "friendly": "Amigável",
+      "hint": "Como datas de arquivos aparecem em Lista e Grade",
+      "iso": "ISO",
+      "label": "Formato de Data",
+      "relative": "Relativo"
     },
     "density": {
       "comfortable": "Confortável",
@@ -2112,7 +2126,7 @@
     },
     "preview-width": {
       "hint": "Largura da pré-visualização lateral",
-      "label": "Prever Largura"
+      "label": "Largura da Pré-Visualização"
     },
     "reduce-animations": {
       "hint": "Evitar esmaecimentos, rolagem suave e deslizamentos de gaveta",
@@ -2135,6 +2149,10 @@
       "placeholder": "Configurações de busca",
       "title": "Configurações - Busca"
     },
+    "search-field": {
+      "hint": "Continua aparecendo enquanto filtra ou busca",
+      "label": "Campo de Busca"
+    },
     "section": {
       "appearance": "Aparência",
       "file-picker": "Seletor de Arquivos",
@@ -2153,7 +2171,7 @@
       "label": "Mostrar Arquivos de Backup (*~)"
     },
     "show-delete": {
-      "hint": "Shift+Delete funciona de ambas as formas",
+      "hint": "Também mostra esta ação onde Mover para Lixeira está disponível",
       "label": "Mostrar Excluir Permanentemente nos Menus de Contexto"
     },
     "show-drives": {
@@ -2249,6 +2267,12 @@
       "hint": "Todos os locais podem gerar miniaturas em compartilhamentos montados. Locais não montados usam miniaturas em cache.",
       "label": "Mostrar Miniatura",
       "local-files": "Arquivos Locais"
+    },
+    "time-format": {
+      "12-hour": "12-Horas",
+      "24-hour": "24-Horas",
+      "hint": "Relógio de 12-horas ou 24-horas para marcações de tempo de arquivos",
+      "label": "Formato de Tempo"
     },
     "toolbar-order": {
       "hint": "Clicar com botão direito na barra de ferramenta para mover",
@@ -2454,6 +2478,7 @@
       "home": "Início",
       "music": "Música",
       "pictures": "Imagens",
+      "projects": "Projetos",
       "public": "Público",
       "templates": "Modelos",
       "trash": "Lixeira",
@@ -2637,6 +2662,7 @@
       "clone-failed": "Não foi possível clonar a origem",
       "close-failed": "Não foi possível fechar o arquivo copiado",
       "copy-failed": "Não foi possível copiar a origem",
+      "crosses-mount": "Não é possível remover itens que estejam nos limites de um ponto de montagem.",
       "inspect-failed": "Não foi possível inspecionar o item",
       "inspect-parent-failed": "Não foi possível inspecionar a pasta pai",
       "link-metadata-failed": "Não foi possível preservar os metadados do link",
@@ -2648,6 +2674,7 @@
       "read-folder-failed": "Não foi possível ler a pasta",
       "readlink-failed": "Não foi possível ler o link simbólico",
       "remove-source-failed": "Não foi possível remover a origem copiada",
+      "size-mismatch": "O tamanho do arquivo copiado não corresponde à origem.",
       "source-changed": "A origem foi alterada durante a transferência.",
       "source-folder-changed": "A pasta de origem foi alterada.",
       "special-file": "Arquivos especiais não podem ser transferidos.",
@@ -2729,7 +2756,7 @@
       "request-extraction": "Não foi possível solicitar a extração: {error}",
       "trash-move-start": "Não foi possível iniciar a movimentação dos itens para fora da Lixeira.",
       "trash-source": "Mova os itens diretamente da Lixeira para uma pasta local.",
-      "unsupported-location": "As transferências de arquivos oferecem suporte a pastas locais e montadas via SFTP, SMB ou WebDAV fora da Lixeira."
+      "unsupported-location": "File transfers support local folders and folders mounted via SFTP, SMB or WebDAV, excluding the Recycle Bin."
     },
     "history-tree": {
       "cancelled": "A captura do histórico de transferências foi cancelada.",
@@ -2807,7 +2834,10 @@
       "destination-changed": "A pasta de destino mudou durante o download.",
       "destination-contains-source": "Uma pasta de destino contém uma origem selecionada.",
       "destination-publish-changed": "A pasta de destino mudou durante a publicação.",
+      "device-publication-uncertain": "O destino do dispositivo talvez esteja incompleto. Inspecione {path} antes de tentar novamente.",
       "device-source": "Arquivos de celulares e câmeras só podem ser copiados ou movidos para pastas locais.",
+      "device-source-protected": "O item deste dispositivo não pode ser removido de sua localização original.",
+      "device-symlink": "Links simbólicos não pode ser transferidos para um dispositivo MTP.",
       "empty-folder-remains": "Uma pasta vazia permanece em {path}",
       "entry-limit": "O limite de entradas de transferência foi atingido.",
       "failed": "A operação do provedor falhou.",
@@ -2838,13 +2868,14 @@
       "symlink-failed": "Não foi possível criar o link simbólico",
       "symlink-namespace": "Links simbólicos exigem o mesmo namespace de servidor local ou SFTP.",
       "too-many-sources": "Muitas origens de transferência.",
-      "unsupported-location": "Esta transferência requer locais locais ou montados via SFTP, SMB ou WebDAV."
+      "unsupported-location": "Esta transferência requer local dispositivo ou localizações remotas montadas suportadas."
     },
     "provider-item": {
       "cancelled": "Operação cancelada.",
       "changed": "O item foi alterado. Reabra esta ação.",
       "contains-mount": "Não é possível excluir permanentemente uma pasta que contém um ponto de montagem.",
       "cycle": "A pasta contém um ciclo no sistema de arquivos.",
+      "delete-denied": "O provedor não permite exclusão deste item.",
       "invalid-name": "O provedor retornou um nome de arquivo inválido.",
       "not-folder": "O destino não é uma pasta.",
       "replaced": "O item foi movido ou substituído. Reabra esta ação.",
@@ -2969,6 +3000,9 @@
       "place-failed": "Não foi possível colocar o item no destino",
       "prepare-failed": "Não foi possível preparar o destino",
       "previous-retained": "O destino anterior mudou e foi mantido em {name}",
+      "rclone-copy-only": "Somente arquivos e pastas regulares podem ser copiados para um ponto de montagem Rclone. Use Copiar e verifique o envio antes de remover os originais.",
+      "rclone-partial": "{error} Verifique {path} por arquivos incompletos.",
+      "rclone-replace": "Este ponto de montagem Rclone não pode ter seus itens substituídos de forma segura. Escolha \"Manter Ambos\" ou \"Pule\".",
       "remove-merged-failed": "Não foi possível remover a pasta de origem mesclada vazia",
       "remove-staging-failed": "Não foi possível remover o diretório temporário antes da mesclagem: {name}",
       "replace-removes-source": "A substituição removeria a origem da transferência.",
@@ -3004,7 +3038,9 @@
       "message-one": "Este item será excluído permanentemente. Esta ação não pode ser desfeita.",
       "title-items": "Excluir {count} item?",
       "title-items-plural": "Excluir {count} itens?",
-      "title-named": "Excluir \"{name}\"?"
+      "title-named": "Excluir \"{name}\"?",
+      "unavailable-many": "Lixeira não está disponível para estes itens. Apagá-los permanentemente? Isto não pode ser desfeito.",
+      "unavailable-one": "Lixeira não está disponível para este item. Apagá-lo permanentemente? Isto não pode ser desfeito."
     },
     "count": {
       "cancelled": "{count} cancelado",
@@ -3138,6 +3174,20 @@
       "grid": "Visualização em grade",
       "list": "Visualização em lista"
     },
+    "month": {
+      "apr": "Abr.",
+      "aug": "Aug.",
+      "dec": "Dez.",
+      "feb": "Fev.",
+      "jan": "Jan.",
+      "jul": "Jul.",
+      "jun": "Jun.",
+      "mar": "Mar.",
+      "may": "Maio",
+      "nov": "Nov.",
+      "oct": "Out.",
+      "sep": "Set."
+    },
     "options": {
       "tooltip": "Opções de visualização: {field}, {direction}"
     },
@@ -3168,6 +3218,30 @@
       "smallest-first": "menores primeiro",
       "title": "Ordenar arquivos",
       "z-to-a": "Z para A"
+    },
+    "time": {
+      "am": "{time} AM",
+      "days-ago": "{count} dia atrás",
+      "days-ago-plural": "{count} dias atrás",
+      "hours-ago": "{count} hora atrás",
+      "hours-ago-plural": "{count} horas atrás",
+      "just-now": "Agora mesmo",
+      "minutes-ago": "{count} minuto atrás",
+      "minutes-ago-plural": "{count} minutos atrás",
+      "month-day": "{month} {day}",
+      "month-day-time": "{month} {day}, {time}",
+      "month-day-year": "{month} {day}, {year}",
+      "months-ago": "{count} mês atrás",
+      "months-ago-plural": "{count} meses atrás",
+      "pm": "{time} PM",
+      "today": "Hoje, {time}",
+      "today-only": "Hoje",
+      "weeks-ago": "{count} semana atrás",
+      "weeks-ago-plural": "{count} semanas atrás",
+      "years-ago": "{count} ano atrás",
+      "years-ago-plural": "{count} anos atrás",
+      "yesterday": "Ontem, {time}",
+      "yesterday-only": "Ontem"
     }
   }
 }
