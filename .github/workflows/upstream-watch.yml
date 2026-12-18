@@ -1,18 +1,19 @@
 name: Upstream watcher
 
-# Checks the upstream project once a day and opens an issue in this repository every
-# NOTIFY_EVERY (default 10) upstream commits that are not merged here yet. The last
-# notified commit is read from the newest issue carrying the `upstream-update` label,
-# so this workflow needs no repository state of its own.
+# Checks the upstream project every hour and opens an issue when it publishes a new
+# release (tag). The last reported release is read from the newest issue carrying the
+# `upstream-update` label, so this workflow needs no repository state of its own.
+# Commit counts are still reported as context, but they no longer trigger issues.
 
 on:
   schedule:
-    # Daily at 07:23 UTC; GitHub may delay scheduled runs at busy times.
-    - cron: "23 7 * * *"
+    # Hourly at :23 so a new upstream release is reported within the hour; GitHub may
+    # delay scheduled runs at busy times.
+    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       force:
-        description: Open an issue even when fewer than NOTIFY_EVERY commits are pending
+        description: Open an issue for the latest release even if it was already reported
         type: boolean
         default: false
 
@@ -26,13 +27,12 @@ concurrency:
 
 env:
   UPSTREAM_REPO: ${{ vars.UPSTREAM_REPO || 'noctalia-dev/luciole' }}
-  NOTIFY_EVERY: ${{ vars.UPSTREAM_NOTIFY_EVERY || '10' }}
   ISSUE_LABEL: upstream-update
   FORCE: ${{ inputs.force || 'false' }}
 
 jobs:
   check:
-    name: Check upstream commits
+    name: Check upstream releases
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -46,17 +46,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ ! "$NOTIFY_EVERY" =~ ^[0-9]+$ ]] || (( NOTIFY_EVERY < 1 )); then
-            echo "error: UPSTREAM_NOTIFY_EVERY must be a positive integer (got '$NOTIFY_EVERY')" >&2
-            exit 1
-          fi
           # Issues are the notification channel; fail with a clear message instead of a
           # cryptic gh error when the repository has them turned off.
           if [[ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_issues)" != "true" ]]; then
             echo "error: issues are disabled in $GITHUB_REPOSITORY; enable them in Settings > General > Features" >&2
             exit 1
           fi
-          echo "upstream=$UPSTREAM_REPO notify_every=$NOTIFY_EVERY force=$FORCE"
+          echo "upstream=$UPSTREAM_REPO force=$FORCE"
 
       - name: Fetch upstream and origin
         run: |
@@ -66,7 +62,7 @@ jobs:
           git fetch --no-tags --prune upstream '+refs/heads/main:refs/remotes/upstream/main'
           git fetch --no-tags --prune origin '+refs/heads/main:refs/remotes/origin/main'
 
-      - name: Evaluate pending commits
+      - name: Evaluate upstream release
         id: evaluate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -75,13 +71,42 @@ jobs:
           upstream_head="$(git rev-parse refs/remotes/upstream/main)"
           origin_head="$(git rev-parse refs/remotes/origin/main)"
 
-          # The newest tracking issue remembers which upstream commit was already
-          # reported, so each issue covers the commits that arrived after it.
+          # Latest stable release (the API skips drafts and prereleases).
+          release_tag=""
+          release_url=""
+          release_date=""
+          release_commit=""
+          release_name=""
+          release_json="$(gh api "repos/$UPSTREAM_REPO/releases/latest" 2>/dev/null || true)"
+          if [[ -n "$release_json" ]]; then
+            release_tag="$(jq -r '.tag_name // ""' <<<"$release_json")"
+            release_url="$(jq -r '.html_url // ""' <<<"$release_json")"
+            release_date="$(jq -r '.published_at // ""' <<<"$release_json" | cut -dT -f1)"
+            release_name="$(jq -r '.name // ""' <<<"$release_json")"
+          fi
+
+          # The newest tracking issue remembers which release was already reported.
+          last_release="$(gh issue list --label "$ISSUE_LABEL" --state all --limit 100 --json body \
+            --jq '.[] | (.body // "")' \
+            | grep -o 'upstream-release: [^ ]*' | head -n 1 | awk '{print $2}' || true)"
           last_head="$(gh issue list --label "$ISSUE_LABEL" --state all --limit 100 --json body \
             --jq '.[] | (.body // "")' \
             | grep -o 'upstream-head: [0-9a-f]\{7,40\}' | head -n 1 | awk '{print $2}' || true)"
           last_issue="$(gh issue list --label "$ISSUE_LABEL" --state all --limit 1 --json number \
             --jq '.[0].number // ""' | head -n 1)"
+
+          if [[ -n "$release_tag" ]]; then
+            # Peel the tag so the issue can tell whether the fork already merged it.
+            release_commit="$(git ls-remote upstream "refs/tags/$release_tag^{}" "refs/tags/$release_tag" 2>/dev/null \
+              | head -n 1 | cut -f1 || true)"
+            if [[ -n "$release_commit" ]] && ! git cat-file -e "${release_commit}^{commit}" 2>/dev/null; then
+              git fetch --no-tags upstream "$release_commit" >/dev/null 2>&1 || true
+            fi
+            if [[ -n "$release_commit" ]] && ! git cat-file -e "${release_commit}^{commit}" 2>/dev/null; then
+              echo "warning: could not fetch $release_tag ($release_commit)" >&2
+              release_commit=""
+            fi
+          fi
 
           base=""
           if [[ -n "$last_head" ]]; then
@@ -102,26 +127,29 @@ jobs:
 
           count="$(git rev-list --count "$upstream_head" "^$origin_head" "^$base")"
           ahead="$(git rev-list --count "$upstream_head" "^$origin_head")"
-          behind="$(git rev-list --count "$origin_head" "^$upstream_head")"
 
           notify=false
-          if (( count > 0 )); then
-            if (( count >= NOTIFY_EVERY )) || [[ "$FORCE" == "true" ]]; then
-              notify=true
-            fi
+          if [[ -n "$release_tag" && "$release_tag" != "$last_release" ]]; then
+            notify=true
+          fi
+          if [[ -n "$release_tag" && "$FORCE" == "true" ]]; then
+            notify=true
           fi
 
-          echo "base=$base"
-          echo "upstream_head=$upstream_head"
-          echo "pending_since_last=$count total_behind=$ahead local_only=$behind notify=$notify"
+          echo "release=$release_tag last_reported=${last_release:-none} pending_since_last=$count total_behind=$ahead notify=$notify"
           {
             echo "base=$base"
             echo "upstream_head=$upstream_head"
             echo "origin_head=$origin_head"
             echo "count=$count"
             echo "ahead=$ahead"
-            echo "behind=$behind"
             echo "last_issue=$last_issue"
+            echo "last_release=$last_release"
+            echo "release_tag=$release_tag"
+            echo "release_url=$release_url"
+            echo "release_date=$release_date"
+            echo "release_name=$release_name"
+            echo "release_commit=$release_commit"
             echo "notify=$notify"
           } >> "$GITHUB_OUTPUT"
 
@@ -135,6 +163,10 @@ jobs:
           COUNT: ${{ steps.evaluate.outputs.count }}
           AHEAD: ${{ steps.evaluate.outputs.ahead }}
           LAST_ISSUE: ${{ steps.evaluate.outputs.last_issue }}
+          RELEASE_TAG: ${{ steps.evaluate.outputs.release_tag }}
+          RELEASE_URL: ${{ steps.evaluate.outputs.release_url }}
+          RELEASE_DATE: ${{ steps.evaluate.outputs.release_date }}
+          RELEASE_COMMIT: ${{ steps.evaluate.outputs.release_commit }}
         run: |
           set -euo pipefail
           upstream_url="https://github.com/$UPSTREAM_REPO"
@@ -142,20 +174,26 @@ jobs:
           head_short="$(git rev-parse --short "$UPSTREAM_HEAD")"
           upstream_version="$(git show "$UPSTREAM_HEAD:VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
           local_version="$(tr -d '[:space:]' < VERSION)"
-          # Upstream publishes tagged releases now, so report the newest one and whether
-          # this fork already ships a binary build of it (tags look like v1.0.0-fork.1).
-          upstream_tag="$(git ls-remote --tags --refs "https://github.com/$UPSTREAM_REPO.git" 'v*' 2>/dev/null \
-            | sed 's#.*refs/tags/##' | sort -V | tail -n 1 || true)"
           fork_tags="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName \
             --jq '.[].tagName' 2>/dev/null || true)"
-          release_line="none"
-          if [[ -n "$upstream_tag" ]]; then
-            release_line="\`$upstream_tag\`"
-            if grep -qxE "v${upstream_tag#v}-fork\.[0-9]+" <<<"$fork_tags"; then
-              release_line+=" (fork binary published)"
+
+          # Fork binaries are tagged v<VERSION>-fork.N, so the issue can say whether one
+          # already exists and which number the next build should use.
+          fork_binary="none"
+          next_fork=1
+          if [[ -n "$RELEASE_TAG" ]]; then
+            mapfile -t matches < <(grep -E "^v${RELEASE_TAG#v}-fork\.[0-9]+$" <<<"$fork_tags" | sort -V || true)
+            if (( ${#matches[@]} > 0 )); then
+              fork_binary="\`${matches[-1]}\`"
+              next_fork=$(( ${matches[-1]##*-fork.} + 1 ))
             else
-              release_line+=" (no fork binary yet)"
+              fork_binary="not published yet"
             fi
+          fi
+
+          merged="no"
+          if [[ -n "$RELEASE_COMMIT" ]] && git merge-base --is-ancestor "$RELEASE_COMMIT" "$ORIGIN_HEAD" 2>/dev/null; then
+            merged="yes"
           fi
 
           # Newest 100 commits, oldest first, so the list reads like the history.
@@ -170,21 +208,27 @@ jobs:
           head_date="${head_date//\`/\'}"
 
           {
+            echo "<!-- upstream-release: $RELEASE_TAG -->"
             echo "<!-- upstream-base: $BASE -->"
             echo "<!-- upstream-head: $UPSTREAM_HEAD -->"
             echo
-            echo "\`$UPSTREAM_REPO\` gained **$COUNT commits** since the last notification ($base_short)."
-            echo "Upstream \`main\` is now \`$head_short\` and this fork is **$AHEAD commits behind**."
+            echo "\`$UPSTREAM_REPO\` published **$RELEASE_TAG** on $RELEASE_DATE."
             echo
+            echo "- Release: [\`$RELEASE_TAG\`]($RELEASE_URL)"
             echo "- Upstream head: [\`$head_short\`]($upstream_url/commit/$UPSTREAM_HEAD) $head_date"
             echo "- Upstream VERSION: \`${upstream_version:-unknown}\`"
             echo "- This fork VERSION: \`$local_version\`"
-            echo "- Upstream release: $release_line"
+            echo "- Fork contains the release commit: $merged"
+            echo "- Fork binary for $RELEASE_TAG: $fork_binary"
+            echo "- Commits in the fork's main missing here: $AHEAD"
             echo "- Last notification: $previous"
-            echo "- Threshold: every $NOTIFY_EVERY upstream commits"
             echo
-            echo "### New upstream commits"
+            echo "### Upstream commits since $base_short"
             echo
+            if (( total == 0 )); then
+              echo "_No pending upstream commits: the fork already contains this release._"
+              echo
+            fi
             if (( total > shown )); then
               echo "_Showing the newest $shown of $total commits since $base_short._"
               echo
@@ -196,27 +240,34 @@ jobs:
               echo "- [\`$short\`]($upstream_url/commit/$sha) \`$subject\` ($author, $date)"
             done
             echo
-            echo "### Reviewing the changes"
+            echo "### Updating the fork"
             echo
             echo '```sh'
             echo "git fetch upstream main"
-            echo "git log --stat HEAD..upstream/main"
-            echo "git diff HEAD...upstream/main"
+            echo "git merge upstream/main"
+            echo "git push origin main"
             echo '```'
             echo
-            echo "Close this issue once the commits are reviewed or merged. The next issue opens after"
-            echo "$NOTIFY_EVERY more upstream commits, or run **Actions > Upstream watcher > Run workflow**"
-            echo "with \`force\` checked to open one immediately."
+            echo "### Publishing the fork binary"
+            echo
+            echo '```sh'
+            echo "git tag -a v${RELEASE_TAG#v}-fork.$next_fork -m \"Luciole ${RELEASE_TAG#v}-fork.$next_fork (fork binary)\""
+            echo "git push origin v${RELEASE_TAG#v}-fork.$next_fork"
+            echo '```'
+            echo
+            echo "Close this issue once the release is merged and the binary is published."
+            echo "A new issue opens when upstream publishes its next release, or run"
+            echo "**Actions > Upstream watcher > Run workflow** with \`force\` checked."
           } > issue-body.md
 
           gh label create "$ISSUE_LABEL" --force \
             --repo "$GITHUB_REPOSITORY" \
             --color FBCA04 \
-            --description "Upstream commits reported by the daily watcher"
+            --description "Upstream releases reported by the daily watcher"
 
           gh issue create \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Upstream: $COUNT new commits in $UPSTREAM_REPO" \
+            --title "Upstream release $RELEASE_TAG in $UPSTREAM_REPO" \
             --body-file issue-body.md \
             --label "$ISSUE_LABEL"
 
@@ -229,19 +280,22 @@ jobs:
           COUNT: ${{ steps.evaluate.outputs.count }}
           AHEAD: ${{ steps.evaluate.outputs.ahead }}
           NOTIFY: ${{ steps.evaluate.outputs.notify }}
+          RELEASE_TAG: ${{ steps.evaluate.outputs.release_tag }}
+          LAST_RELEASE: ${{ steps.evaluate.outputs.last_release }}
         run: |
           {
             echo "## Upstream watcher"
             echo
             echo "- Upstream: \`$UPSTREAM_REPO\`"
+            echo "- Latest upstream release: ${RELEASE_TAG:-none}"
+            echo "- Last reported release: ${LAST_RELEASE:-none}"
+            echo "- Commits behind upstream: ${AHEAD:-unknown}"
             echo "- Pending since last notification: ${COUNT:-unknown}"
-            echo "- Total commits behind upstream: ${AHEAD:-unknown}"
-            echo "- Threshold: $NOTIFY_EVERY (forced: $FORCE)"
-            echo "- Issue opened: ${NOTIFY:-false}"
+            echo "- Issue opened: ${NOTIFY:-false} (forced: $FORCE)"
           } >> "$GITHUB_STEP_SUMMARY"
 
           # List what is pending on every run, so the run page answers "what changed"
-          # even when the threshold is not reached and no issue is opened.
+          # even when the release was already reported and no issue is opened.
           if [[ -n "${UPSTREAM_HEAD:-}" && -n "${BASE:-}" && -n "${ORIGIN_HEAD:-}" ]]; then
             mapfile -t commits < <(git rev-list --reverse "$UPSTREAM_HEAD" "^$BASE" "^$ORIGIN_HEAD")
             total="${#commits[@]}"
