@@ -493,6 +493,10 @@ namespace {
       case luciole::ArchivePhase::Cleaning:
         phaseLabel = i18n::tr("jobs.phase.cleaning-up");
         break;
+      case luciole::ArchivePhase::WaitingLinks:
+        phaseLabel = i18n::tr("jobs.phase.awaiting-confirmation");
+        activity.canReview = true;
+        break;
       case luciole::ArchivePhase::WaitingPassword:
         phaseLabel = i18n::tr("jobs.phase.awaiting-password");
         activity.canReview = true;
@@ -802,6 +806,17 @@ namespace {
 } // namespace
 
 std::optional<luciole::JobActivity> jobActivity(const OperationJob& job, bool details) {
+  if (job.queued()) {
+    luciole::JobActivity activity;
+    activity.id = job.id();
+    activity.title = job.queuedTitle().empty() ? i18n::tr("jobs.kind.copy") : job.queuedTitle();
+    activity.summary = job.queuedItem().empty() ? i18n::tr("jobs.phase.queued") : job.queuedItem();
+    activity.statusRight = i18n::tr("jobs.phase.queued");
+    activity.state = luciole::ActivityState::Waiting;
+    activity.queued = true;
+    activity.canCancel = true;
+    return activity;
+  }
   if (!job.ran() || (job.kind() == JobKind::Permission && !job.activityStarted())) {
     return {};
   }

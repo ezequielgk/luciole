@@ -15,6 +15,7 @@ namespace luciole {
   class FileIconCache;
   class FileLauncher;
   struct DirectoryEntry;
+  class ViewPreferenceWriter;
 } // namespace luciole
 
 struct KeyboardEvent;
@@ -29,7 +30,7 @@ class ArchiveController {
 public:
   ArchiveController(
       PageContext& page, luciole::FileLauncher& launcher, luciole::FileIconCache& icons, WaylandConnection& connection,
-      DragDropController& dragDrop
+      DragDropController& dragDrop, luciole::ViewPreferenceWriter& preferences
   );
   ~ArchiveController();
 
@@ -71,15 +72,18 @@ private:
       const luciole::Location& source, const luciole::Location& destination, std::vector<std::string> selected,
       bool selectOutput = false
   );
+  std::shared_ptr<OperationJob>
+  extractMany(std::vector<luciole::Location> sources, const std::optional<luciole::Location>& destination);
   // The job the archive browser shows: the newest running archive job of the page, else its own.
   OperationJob* shown() const;
   void deferClose();
   void sync();
   void syncPassword();
-  struct PasswordDialog {
+  void syncLinks();
+  struct PendingDialog {
     std::uint64_t job, request;
   };
-  std::optional<PasswordDialog> m_passwordDialog;
+  std::optional<PendingDialog> m_passwordDialog, m_linkDialog;
   std::optional<luciole::JobId> m_dragJob;
   std::optional<luciole::FileError> m_dragError;
 
@@ -107,6 +111,7 @@ private:
   luciole::FileIconCache& m_icons;
   WaylandConnection& m_connection;
   DragDropController& m_dragDrop;
+  luciole::ViewPreferenceWriter& m_preferences;
   ArchiveView* m_view = nullptr;
   bool m_wanted = false;
   bool m_dirty = false;

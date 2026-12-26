@@ -266,10 +266,9 @@
   },
   "app": {
     "limit": {
-      "pages": "O limite de páginas do navegador foi atingido.",
+      "pages": "Limite de páginas do navegador atingido.",
       "tabs": "Feche uma aba antes de abrir outra.",
-      "tabs-window": "Feche uma aba antes de abrir outra janela.",
-      "windows": "O limite de oito janelas foi atingido."
+      "tabs-window": "Feche uma aba antes de abrir outra janela."
     },
     "setup": {
       "select-placeholder": "Selecionar..."
@@ -313,6 +312,10 @@
       "label": "Compressão",
       "maximum": "Máximo"
     },
+    "conflict": {
+      "extract-hint": "Mantenha as duas extrações em pastas separadas e numeradas. Os arquivos existentes permanecem onde estão.",
+      "extract-title": "Caminho da Extração já Existe"
+    },
     "count": {
       "files": "{count} arquivo",
       "files-plural": "{count} arquivo2",
@@ -351,6 +354,7 @@
     "error": {
       "backend-failed": "A infraestrutura de arquivos compactados falhou.",
       "cancelled": "Operação de arquivo cancelada.",
+      "damaged": "O arquivo compactado está danificado ou incompleto.",
       "expanded-size-limit": "O arquivo compactado excede o limite de tamanho expandido.",
       "extract-start-failed": "Não foi possível iniciar a extração.",
       "item-open-failed": "Não foi possível abrir o item do arquivo compactado",
@@ -411,6 +415,8 @@
       "cyclic": "O arquivo compactado tem uma cadeia de links cíclica.",
       "escapes-folder": "O link do arquivo compactado foge da pasta de extração.",
       "escapes-via-link": "O link do arquivo compactado foge através de outro link.",
+      "review-hint": "Esses links podem apontar para fora da pasta extraída ou formar um loop. Restaure-os somente se você confiar no arquivo compactado. Mesmo se você ignorá-los, os outros arquivos serão extraídos.",
+      "skip": "Pular Links",
       "too-deep": "Link do Arquivo é muito aprofundado."
     },
     "password": {
@@ -1501,8 +1507,6 @@
       "truncated": "Truncado"
     },
     "tooltip": {
-      "bytes": "{count} byte",
-      "bytes-plural": "{count} bytes",
       "metadata-unavailable": "Metadados indisponíveis",
       "source-changed": "Este item foi alterado",
       "status": "Status",
@@ -2258,6 +2262,10 @@
       "hint": "Por exemplo: foot ou kitty. Deixe em branco para usar $TERMINAL e depois descoberta automática.",
       "label": "Comando do terminal"
     },
+    "thumbnail-checkerboard": {
+      "hint": "Mostrar o padrão quadriculado atrás de áreas transparentes de miniaturas",
+      "label": "Transparência do Padrão Quadriculado"
+    },
     "thumbnail-size-limit": {
       "hint": "Arquivos maiores não geram miniaturas; vídeo e áudio não são limitados",
       "label": "Limite de tamanho de origem das miniaturas"
@@ -3006,6 +3014,7 @@
       "remove-merged-failed": "Não foi possível remover a pasta de origem mesclada vazia",
       "remove-staging-failed": "Não foi possível remover o diretório temporário antes da mesclagem: {name}",
       "replace-removes-source": "A substituição removeria a origem da transferência.",
+      "replace-unsupported": "Este sistema de arquivos não pode ter seus itens substituídos de forma segura. Escolha Manter Ambos ou Ignorar.",
       "source-changed": "A pasta de origem mudou.",
       "source-replaced": "A pasta de origem foi movida ou substituída.",
       "special-file": "Arquivos especiais não podem ser transferidos.",

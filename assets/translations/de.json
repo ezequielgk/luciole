@@ -110,6 +110,7 @@
       "reset-column-visibility": "Spaltensichtbarkeit zurücksetzen",
       "reset-column-width": "Spaltenbreite zurücksetzen",
       "reset-column-widths": "Alle Spaltenbreiten zurücksetzen",
+      "search-field": "Suchfeld",
       "separator-missing": "Diese Trennlinie ist nicht mehr verfügbar.",
       "show-all-columns": "Alle Spalten anzeigen",
       "sibling-folders": "Geschwisterordner",
@@ -265,10 +266,9 @@
   },
   "app": {
     "limit": {
-      "pages": "Das Browser-Seitenlimit wurde erreicht.",
+      "pages": "Browser-Seitenlimit erreicht.",
       "tabs": "Schließe einen Tab, bevor du einen anderen öffnest.",
-      "tabs-window": "Schließe einen Tab, bevor du ein weiteres Fenster öffnest.",
-      "windows": "Das Limit von acht Fenstern wurde erreicht."
+      "tabs-window": "Schließe einen Tab, bevor du ein weiteres Fenster öffnest."
     },
     "setup": {
       "select-placeholder": "Auswählen…"
@@ -312,6 +312,10 @@
       "label": "Kompression",
       "maximum": "Maximal"
     },
+    "conflict": {
+      "extract-hint": "Speichern Sie beide Extrakte in einem separaten, nummerierten Ordner. Vorhandene Dateien bleiben an ihrem Platz.",
+      "extract-title": "Der Extraktionspfad ist bereits vorhanden"
+    },
     "count": {
       "files": "{count} Datei",
       "files-plural": "{count} Dateien",
@@ -350,6 +354,7 @@
     "error": {
       "backend-failed": "Archiv-Backend fehlgeschlagen.",
       "cancelled": "Archivoperation abgebrochen.",
+      "damaged": "Das Archiv ist beschädigt oder unvollständig.",
       "expanded-size-limit": "Archiv überschreitet das Limit für die entpackte Größe.",
       "extract-start-failed": "Extrahierung konnte nicht gestartet werden.",
       "item-open-failed": "Archiv-Element konnte nicht geöffnet werden",
@@ -483,6 +488,7 @@
       "command-required": "Verschlüsselte 7z- und RAR-Archive erfordern einen installierten 7-Zip-Befehl (7zz oder 7z).",
       "encrypted-links-unsupported": "Verschlüsselte 7z-Link-Metadaten werden noch nicht unterstützt.",
       "extract-limit": "Der 7-Zip-Befehl konnte dieses Archiv nicht innerhalb seiner Limits entpacken.",
+      "header-invalid": "Der 7z-Header ist beschädigt oder unvollständig.",
       "header-unlock-failed": "Der 7z-Header konnte nicht entsperrt werden.",
       "listing-invalid": "Der 7-Zip-Befehl hat eine ungültige Liste zurückgegeben.",
       "members-unlock-failed": "Die ausgewählten 7z-Elemente konnten nicht entsperrt werden.",
@@ -1499,8 +1505,6 @@
       "truncated": "Gekürzt"
     },
     "tooltip": {
-      "bytes": "{count} Byte",
-      "bytes-plural": "{count} Bytes",
       "metadata-unavailable": "Metadaten nicht verfügbar",
       "source-changed": "Dieses Element hat sich geändert",
       "status": "Status",
@@ -2147,6 +2151,10 @@
       "placeholder": "Einstellungen durchsuchen",
       "title": "Einstellungen – Suche"
     },
+    "search-field": {
+      "hint": "Wird bei der Suche oder beim Filtern weiterhin angezeigt",
+      "label": "Suchfeld"
+    },
     "section": {
       "appearance": "Erscheinungsbild",
       "file-picker": "Dateiauswahl",
@@ -2251,6 +2259,10 @@
     "terminal-command": {
       "hint": "Zum Beispiel: foot oder kitty. Leer lassen, um $TERMINAL und danach die automatische Erkennung zu verwenden.",
       "label": "Terminal-Befehl"
+    },
+    "thumbnail-checkerboard": {
+      "hint": "Hinter den transparenten Bereichen der Vorschaubilder ein Schachbrettmuster anzeigen",
+      "label": "Transparenz Schachbrettmuster"
     },
     "thumbnail-size-limit": {
       "hint": "Größere Dateien erhalten kein Vorschaubild; Video und Audio sind nicht limitiert",
@@ -2472,6 +2484,7 @@
       "home": "Persönlich",
       "music": "Musik",
       "pictures": "Bilder",
+      "projects": "Projekte",
       "public": "Öffentlich",
       "templates": "Vorlagen",
       "trash": "Papierkorb",
@@ -2993,9 +3006,13 @@
       "place-failed": "Element konnte nicht im Ziel platziert werden",
       "prepare-failed": "Ziel konnte nicht vorbereitet werden",
       "previous-retained": "Das vorherige Ziel hat sich geändert und wurde in {name} beibehalten",
+      "rclone-copy-only": "Es können nur normale Dateien und Ordner auf eine rclone-Einbindung kopiert werden. Wählen Sie „Kopieren“ und überprüfen Sie den Upload, bevor Sie die Originale löschen.",
+      "rclone-partial": "{error} Überprüfen Sie {path} auf unvollständige Dateien.",
+      "rclone-replace": "Diese rclone-Einbindung kann vorhandene Elemente nicht sicher ersetzen. Wählen Sie „Beides behalten“ oder „Überspringen“.",
       "remove-merged-failed": "Der leere zusammengeführte Quellordner konnte nicht entfernt werden",
       "remove-staging-failed": "Das Staging konnte vor dem Zusammenführen nicht entfernt werden: {name}",
       "replace-removes-source": "Ein Ersetzen würde die Übertragungsquelle entfernen.",
+      "replace-unsupported": "Dieses Dateisystem kann vorhandene Elemente nicht sicher überschreiben. Wählen Sie „Beide behalten“ oder „Überspringen“.",
       "source-changed": "Der Quellordner hat sich geändert.",
       "source-replaced": "Der Quellordner wurde verschoben oder ersetzt.",
       "special-file": "Spezialdateien können nicht übertragen werden.",

@@ -101,7 +101,10 @@ void TransferController::pasteInto(const luciole::ActionRequest& request) {
 void TransferController::paste(
     const luciole::ActionRequest& request, luciole::ActionScope scope, luciole::Location destination
 ) {
-  m_pendingFilePaste = true;
+  // The clipboard still has to answer the previous paste.
+  if (std::exchange(m_pendingFilePaste, true)) {
+    return;
+  }
   const std::weak_ptr<int> lifetime = m_lifetime;
   m_page.clipboard().requestFiles([this, lifetime, request, scope, destination = std::move(destination)](
                                       std::optional<luciole::ClipboardFiles> selection
@@ -126,9 +129,6 @@ void TransferController::paste(
     }
     const bool pending = std::exchange(m_pendingFilePaste, false);
     if (!pending || !m_page.visible() || !m_page.requestCurrent(request, scope)) {
-      return;
-    }
-    if (m_page.operationsBusy()) {
       return;
     }
     const bool cut = selection->payload.cut;
@@ -169,9 +169,6 @@ void TransferController::pasteImage(
       m_page.actionError(i18n::tr("transfer.error.clipboard-image"));
       return;
     }
-    if (m_page.operationsBusy()) {
-      return;
-    }
     m_create.openImagePaste(std::move(*image), std::move(destination));
   });
 }
@@ -199,10 +196,20 @@ void TransferController::transfer(
 }
 
 std::shared_ptr<OperationJob> TransferController::start(luciole::TransferRequest request) {
-  auto job = m_page.jobs().create<luciole::TransferService>();
-  if (!job->service<luciole::TransferService>().start(std::move(request))) {
-    return nullptr;
-  }
+  const auto action = request.action;
+  auto sources = request.sources;
+  const auto destination = request.destination;
+  auto job = m_page.jobs().createQueued<luciole::TransferService>(
+      JobScope::Follow, [request = std::move(request)](luciole::TransferService& service) mutable {
+        return service.start(std::move(request));
+      }
+  );
+  job->describeQueued(
+      action == luciole::TransferAction::Copy       ? i18n::tr("jobs.kind.copy")
+          : action == luciole::TransferAction::Move ? i18n::tr("jobs.kind.move")
+                                                    : i18n::tr("jobs.kind.create-links"),
+      std::move(sources), {destination}
+  );
   return job;
 }
 
@@ -215,7 +222,7 @@ void TransferController::finishMove(OperationJob& job, luciole::ClipboardFiles s
 void TransferController::extractDrop(
     luciole::ExtractionOffer offer, const luciole::Location& destination, luciole::DropCompletion finish
 ) {
-  if (m_page.operationsBusy() || !m_page.visible() || m_page.popupSurface()) {
+  if (!m_page.visible() || m_page.popupSurface()) {
     finish(false);
     return;
   }
@@ -260,19 +267,21 @@ void TransferController::receiveDrop(
 void TransferController::trashDrop(
     luciole::FilePayload payload, const luciole::DropOptions& options, luciole::DropCompletion finish
 ) {
-  if (m_page.operationsBusy()
-      || options.action != luciole::DragAction::Move
+  if (options.action != luciole::DragAction::Move
       || !options.canMove
       || !options.select
       || !options.select(luciole::TransferAction::Move)) {
     finish(false);
     return;
   }
+  auto places = payload.locations;
   const auto job = m_page.jobs().create<luciole::TrashService>();
   if (!job->service<luciole::TrashService>().prepare(std::move(payload.locations))) {
     finish(false);
     return;
   }
+  job->describeQueued(i18n::tr("jobs.kind.move-to-trash"), std::move(places));
+  m_page.jobs().enqueue<luciole::TrashService>(job, [](luciole::TrashService& service) { return service.trash(); });
   // whenFinished waits through preparation; only a drop whose every item reached Trash acknowledges success, and
   // source removal belongs to the Trash backend.
   job->whenFinished([finish = std::move(finish)](OperationJob& done) {
@@ -321,11 +330,11 @@ void TransferController::extractedDrop(
   }
   const auto& source = payload.locations.front();
   const auto target = destination.child(luciole::archiveFolderName(source));
-  const auto job = m_page.jobs().create<luciole::ArchiveService>();
-  if (!job->service<luciole::ArchiveService>().extract(source, target, {}, nullptr)) {
-    finish(false);
-    return;
-  }
+  const auto job = m_page.jobs().createQueued<luciole::ArchiveService>(
+      JobScope::Follow,
+      [source, target](luciole::ArchiveService& service) { return service.extract(source, target, {}, nullptr); }
+  );
+  job->describeQueued(i18n::tr("jobs.kind.extract"), {source}, {target});
   job->whenIdle([finish = std::move(finish)](OperationJob& done) {
     const auto& archives = done.service<luciole::ArchiveService>();
     finish(!archives.error().has_value() && !archives.results().empty());
@@ -340,7 +349,6 @@ void TransferController::moveIntoNewFolder(
       || !options.canMove
       || !destination.isNative()
       || !m_page.visible()
-      || m_page.operationsBusy()
       || !m_page.popupAvailable()) {
     finish(false);
     return;
@@ -474,7 +482,6 @@ void TransferController::syncNewFolder() {
   }
   if (pending->context != m_page.browser().contextSerial()
       || !m_page.visible()
-      || m_page.operationsBusy()
       || !snapshot.destination
       || !pending->options.select
       || !pending->options.select(luciole::TransferAction::Move)) {
@@ -505,11 +512,7 @@ void TransferController::chooseDrop(
     luciole::FilePayload payload, const luciole::Location& destination, luciole::DropOptions options,
     luciole::DropCompletion finish
 ) {
-  if (payload.locations.empty()
-      || !m_page.visible()
-      || m_page.popupSurface()
-      || m_page.operationsBusy()
-      || !m_page.popupAvailable()) {
+  if (payload.locations.empty() || !m_page.visible() || m_page.popupSurface() || !m_page.popupAvailable()) {
     finish(false);
     return;
   }
@@ -548,7 +551,7 @@ void TransferController::chooseDrop(
       return;
     }
     if (id == kDropExtract) {
-      if (!m_page.visible() || m_page.operationsBusy() || context != m_page.browser().contextSerial()) {
+      if (!m_page.visible() || context != m_page.browser().contextSerial()) {
         pending->cancel();
         return;
       }
@@ -557,7 +560,7 @@ void TransferController::chooseDrop(
       return;
     }
     if (id == kDropNewFolder) {
-      if (!m_page.visible() || m_page.operationsBusy() || context != m_page.browser().contextSerial()) {
+      if (!m_page.visible() || context != m_page.browser().contextSerial()) {
         pending->cancel();
         return;
       }
@@ -571,7 +574,6 @@ void TransferController::chooseDrop(
         : id == kDropMove               ? luciole::TransferAction::Move
                                         : luciole::TransferAction::Link;
     if (!m_page.visible()
-        || m_page.operationsBusy()
         || context != m_page.browser().contextSerial()
         || !pending->options.select
         || !pending->options.select(action)) {
@@ -696,9 +698,12 @@ void TransferController::syncConflict() {
   }
   const bool archive = job->kind() == JobKind::Archive;
   const bool restore = job->kind() == JobKind::Restore;
+  const bool extracting = archive && conflict->sourceDirectory;
+  const bool protectedFolder = (archive || restore) && conflict->involvesFolder();
   const bool permanentReplace = !archive && !restore;
   const ActiveConflict active{.job = job->id(), .conflict = conflict->id};
-  const float width = m_page.dialogWidth(DialogWidth::Medium);
+  const auto tier = extracting ? DialogWidth::Small : DialogWidth::Medium;
+  const float width = m_page.dialogWidth(tier);
   auto facts = [&](const std::string& title, bool folder, std::optional<std::uint64_t> bytes,
                    std::optional<std::uint64_t> modified) {
     std::string description =
@@ -735,15 +740,17 @@ void TransferController::syncConflict() {
       m_page.dismissPopup();
     }
   };
+  const auto title = extracting ? i18n::tr("archive.conflict.extract-title") : i18n::tr("transfer.conflict.title");
+  const auto folderHint = extracting   ? i18n::tr("archive.conflict.extract-hint")
+      : protectedFolder                ? i18n::tr("transfer.conflict.replace-unavailable")
+      : conflict->canMerge && !archive ? i18n::tr("transfer.conflict.merge-hint")
+                                       : i18n::tr("transfer.conflict.replace-folder-hint");
   Button* keepBoth = nullptr;
   auto root = ui::column(
       {.align = FlexAlign::Stretch},
-      luciole::dialogHeader(
-          i18n::tr("transfer.conflict.title"), "alert-triangle",
-          [choose] { choose(luciole::TransferConflictChoice::Cancel); }
-      ),
+      luciole::dialogHeader(title, "alert-triangle", [choose] { choose(luciole::TransferConflictChoice::Cancel); }),
       ui::label(
-          {.text = conflict->name,
+          {.text = extracting ? luciole::locationEditText(conflict->destination) : conflict->name,
            .maxWidth = width - 24.0F,
            .maxLines = 2,
            .configure = [](Label& name) { name.setUseMarkup(false); }}
@@ -760,7 +767,10 @@ void TransferController::syncConflict() {
       ),
       ui::separator({}),
       ui::row(
-          {.align = FlexAlign::Start, .gap = Style::spaceMd},
+          {.align = FlexAlign::Start,
+           .gap = Style::spaceMd,
+           .visible = !extracting,
+           .participatesInLayout = !extracting},
           facts(
               i18n::tr("transfer.conflict.incoming-label"), conflict->sourceDirectory, conflict->sourceSize,
               conflict->sourceModified
@@ -771,15 +781,13 @@ void TransferController::syncConflict() {
           )
       ),
       ui::label(
-          {.text = restore                      ? i18n::tr("transfer.conflict.replace-unavailable")
-               : conflict->canMerge && !archive ? i18n::tr("transfer.conflict.merge-hint")
-                                                : i18n::tr("transfer.conflict.replace-folder-hint"),
+          {.text = folderHint,
            .fontSize = Style::fontSizeCaption,
            .color = colorSpecFromRole(ColorRole::OnSurfaceVariant),
            .maxWidth = width - 24.0F,
-           .maxLines = 2,
-           .visible = conflict->destinationDirectory,
-           .participatesInLayout = conflict->destinationDirectory}
+           .maxLines = extracting ? 4 : 2,
+           .visible = extracting || conflict->destinationDirectory,
+           .participatesInLayout = extracting || conflict->destinationDirectory}
       ),
       ui::label(
           {.text = i18n::tr("transfer.conflict.replace-permanent"),
@@ -803,8 +811,11 @@ void TransferController::syncConflict() {
                .maxLines = 2}
           )
       ),
+      // Keep every extraction choice clear of a second click on the preceding dialog's Extract button.
       ui::row(
-          {.align = FlexAlign::Center, .justify = FlexJustify::End, .gap = Style::spaceSm},
+          {.align = FlexAlign::Center,
+           .justify = extracting ? FlexJustify::Center : FlexJustify::End,
+           .gap = Style::spaceSm},
           ui::button(
               {.text = i18n::tr("common.cancel"),
                .variant = ButtonVariant::Default,
@@ -830,17 +841,18 @@ void TransferController::syncConflict() {
           ),
           ui::button(
               {.text = i18n::tr("common.replace"),
-               .enabled = !restore || (!conflict->sourceDirectory && !conflict->destinationDirectory),
+               .enabled = !protectedFolder,
                .variant = ButtonVariant::Destructive,
-               .tooltip = restore && (conflict->sourceDirectory || conflict->destinationDirectory)
-                   ? i18n::tr("transfer.conflict.replace-unavailable-short")
-                   : i18n::tr("transfer.conflict.replace"),
+               .tooltip = protectedFolder ? i18n::tr("transfer.conflict.replace-unavailable-short")
+                                          : i18n::tr("transfer.conflict.replace"),
+               .visible = !extracting,
+               .participatesInLayout = !extracting,
                .onClick = [choose] { choose(luciole::TransferConflictChoice::Replace); }}
           )
       )
   );
   luciole::applyDialogStyle(*root);
-  m_page.showDialog(std::move(root), DialogWidth::Medium);
+  m_page.showDialog(std::move(root), tier);
   if (m_page.popupSurface() != nullptr) {
     m_page.activePopup().bind(ActivePopup::Kind::TransferConflict, [this] {
       if (const auto shown = std::exchange(m_activeConflict, std::nullopt)) {
@@ -912,11 +924,14 @@ std::shared_ptr<OperationJob> TransferController::startPayloadTransfer(
       m_page.actionError(i18n::tr("transfer.error.trash-source"));
       return nullptr;
     }
-    auto job = m_page.jobs().create<luciole::RestoreService>();
-    if (!job->service<luciole::RestoreService>().move(std::move(payload.locations), destination)) {
-      m_page.actionError(i18n::tr("transfer.error.trash-move-start"));
-      return nullptr;
-    }
+    auto places = payload.locations;
+    auto job = m_page.jobs().createQueued<luciole::RestoreService>(
+        JobScope::Follow,
+        [sources = std::move(payload.locations), destination](luciole::RestoreService& service) mutable {
+          return service.move(std::move(sources), destination);
+        }
+    );
+    job->describeQueued(i18n::tr("jobs.kind.move-out-trash"), std::move(places), {destination});
     m_page.setActionMessage({});
     return job;
   }
@@ -928,11 +943,7 @@ std::shared_ptr<OperationJob> TransferController::startPayloadTransfer(
     return nullptr;
   }
   m_page.setActionMessage({});
-  auto job = start({std::move(payload.locations), destination, action});
-  if (!job) {
-    m_page.actionError(i18n::tr("transfer.busy.transfer"));
-  }
-  return job;
+  return start({std::move(payload.locations), destination, action});
 }
 
 void TransferController::updateOperationProgress() {

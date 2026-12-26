@@ -8,6 +8,7 @@
 #include "browser/location_presentation.h"
 #include "config/keybinds.h"
 #include "config/settings.h"
+#include "config/view_preference_writer.h"
 #include "core/deferred_call.h"
 #include "core/input/key_modifiers.h"
 #include "core/input/key_symbols.h"
@@ -21,8 +22,11 @@
 #include "render/scene/input_area.h"
 #include "render/scene/input_dispatcher.h"
 #include "ui/browser/file_error_text.h"
+#include "ui/builders.h"
 #include "ui/controls/archive_view.h"
 #include "ui/dialogs/archive_dialog.h"
+#include "ui/dialogs/dialog_chrome.h"
+#include "ui/style.h"
 #include "wayland/popup_surface.h"
 #include "wayland/wayland_connection.h"
 #include "wayland/wayland_seat.h"
@@ -94,9 +98,10 @@ namespace {
 
 ArchiveController::ArchiveController(
     PageContext& page, luciole::FileLauncher& launcher, luciole::FileIconCache& icons, WaylandConnection& connection,
-    DragDropController& dragDrop
+    DragDropController& dragDrop, luciole::ViewPreferenceWriter& preferences
 )
-    : m_page(page), m_launcher(launcher), m_icons(icons), m_connection(connection), m_dragDrop(dragDrop) {}
+    : m_page(page), m_launcher(launcher), m_icons(icons), m_connection(connection), m_dragDrop(dragDrop),
+      m_preferences(preferences) {}
 
 ArchiveController::~ArchiveController() {
   for (const auto& frame : std::views::reverse(m_frames)) {
@@ -131,8 +136,8 @@ void ArchiveController::extractHere(std::vector<luciole::Location> archives) {
   if (archives.size() == 1) {
     started = extract(archives.front(), destination(archives.front()), {}, true);
   } else {
-    const auto job = m_page.jobs().create<luciole::ArchiveService>();
-    started = job->service<luciole::ArchiveService>().extractMany(std::move(archives));
+    const auto job = extractMany(std::move(archives), std::nullopt);
+    started = !job->startFailed();
     if (started) {
       m_extractContexts.emplace(job->id(), m_page.browser().contextSerial());
     }
@@ -233,14 +238,36 @@ bool ArchiveController::extract(
 ) {
   // The archive browser's catalog of `source`, if any, guards against a changed archive.
   auto expected = m_browser ? m_browser->service<luciole::ArchiveService>().catalog() : nullptr;
-  const auto job = m_page.jobs().create<luciole::ArchiveService>();
-  if (!job->service<luciole::ArchiveService>().extract(source, destination, std::move(selected), std::move(expected))) {
+  const auto job = m_page.jobs().createQueued<luciole::ArchiveService>(
+      JobScope::Follow,
+      [source, destination, selected = std::move(selected),
+       expected = std::move(expected)](luciole::ArchiveService& service) mutable {
+        return service.extract(source, destination, std::move(selected), std::move(expected));
+      }
+  );
+  if (job->startFailed()) {
     return false;
   }
+  job->describeQueued(i18n::tr("jobs.kind.extract"), {source}, {destination});
   if (selectOutput) {
     m_extractContexts.emplace(job->id(), m_page.browser().contextSerial());
   }
   return true;
+}
+
+std::shared_ptr<OperationJob> ArchiveController::extractMany(
+    std::vector<luciole::Location> sources, const std::optional<luciole::Location>& destination
+) {
+  const auto job = m_page.jobs().createQueued<luciole::ArchiveService>(
+      JobScope::Follow,
+      [sources, destination](luciole::ArchiveService& service) { return service.extractMany(sources, destination); }
+  );
+  // Without a destination each archive is extracted beside itself.
+  job->describeQueued(
+      i18n::tr("jobs.kind.extract"), std::move(sources),
+      destination ? std::vector{*destination} : std::vector<luciole::Location>{}
+  );
+  return job;
 }
 
 OperationJob* ArchiveController::shown() const {
@@ -252,6 +279,10 @@ OperationJob* ArchiveController::shown() const {
 void ArchiveController::changed(OperationJob& job) {
   auto& archives = job.service<luciole::ArchiveService>();
   m_dirty = true;
+  if (job.startFailed()) {
+    m_page.actionError(i18n::tr("archive.error.extract-start-failed"));
+    return;
+  }
   if (m_wanted && &job == m_browser.get()) {
     if (auto member = archives.takeOpenedMember()) {
       if (member->archive) {
@@ -309,6 +340,7 @@ void ArchiveController::onFrame() {
   // Creating the archive overlay closes old popups. Present a fast worker's
   // password request afterward so that creation cannot cancel the new dialog.
   syncPassword();
+  syncLinks();
 }
 
 luciole::Location ArchiveController::containingFolder(const luciole::Location& source) const {
@@ -324,9 +356,7 @@ luciole::Location ArchiveController::destination(const luciole::Location& source
 void ArchiveController::openDialog(
     std::vector<luciole::Location> sources, std::vector<std::string> selected, bool compress
 ) {
-  if (sources.empty() || m_page.jobs().newest([](const OperationJob& job) {
-        return job.kind() == JobKind::Archive && job.running();
-      })) {
+  if (sources.empty()) {
     return;
   }
   const auto formats = luciole::archiveFormats();
@@ -343,9 +373,8 @@ void ArchiveController::openDialog(
   const auto base = compress ? *parent : containingFolder(source);
   const auto archiveCount = compress ? 1 : sources.size();
   const bool batch = archiveCount > 1;
-  const std::string name = (sources.size() == 1 ? source.displayName().value_or(i18n::tr("archive.action.label"))
-                                                : i18n::tr("archive.action.label"))
-      + (formats.empty() ? ".zip" : std::string(formats.front().suffix));
+  const std::string name = sources.size() == 1 ? source.displayName().value_or(i18n::tr("archive.action.label"))
+                                               : i18n::tr("archive.action.label");
   auto root = std::make_unique<ArchiveDialog>(
       compress, name, luciole::locationEditText(compress || batch ? base : destination(source)),
       [this, sources = std::move(sources), selected = std::move(selected), base, compress](
@@ -374,18 +403,30 @@ void ArchiveController::openDialog(
             ? m_page.jobs().create<luciole::ArchiveService>()->service<luciole::ArchiveService>().compress(
                   sources, destination, format, level, password
               )
-            : sources.size() > 1
-            ? m_page.jobs().create<luciole::ArchiveService>()->service<luciole::ArchiveService>().extractMany(
-                  sources, destination
-              )
-            : extract(sources.front(), destination, selected);
+            : sources.size() > 1 ? !extractMany(sources, destination)->startFailed()
+                                 : extract(sources.front(), destination, selected);
         if (!started) {
           return i18n::tr("archive.error.start-failed");
+        }
+        if (compress) {
+          // Save only the values that changed, so an untouched choice keeps following config.toml.
+          const auto& current = m_page.settings();
+          std::vector<luciole::OverrideEdit> edits;
+          if (format != current.archiveFormat) {
+            edits.emplace_back(luciole::BrowserPreference::ArchiveFormat, format);
+          }
+          if (level != current.archiveCompressionLevel) {
+            edits.emplace_back(luciole::BrowserPreference::ArchiveCompressionLevel, level);
+          }
+          if (!edits.empty()) {
+            m_preferences.submit(edits);
+          }
         }
         m_page.dismissPopup();
         return {};
       },
-      [this] { m_page.dismissPopup(); }, archiveCount
+      [this] { m_page.dismissPopup(); }, archiveCount, m_page.settings().archiveFormat,
+      m_page.settings().archiveCompressionLevel
   );
   auto* dialog = root.get();
   m_page.showDialog(std::move(root), DialogWidth::Medium);
@@ -423,7 +464,7 @@ void ArchiveController::syncPassword() {
   if (!request) {
     return;
   }
-  const PasswordDialog active{job->id(), request->id};
+  const PendingDialog active{job->id(), request->id};
   auto root = std::make_unique<ArchivePasswordDialog>(
       request->source.displayName().value_or(i18n::tr("archive.action.label")), request->retry,
       [this, active](std::string password) {
@@ -452,6 +493,117 @@ void ArchiveController::syncPassword() {
   } else {
     job->cancel();
   }
+}
+
+void ArchiveController::syncLinks() {
+  using luciole::ArchiveLinkChoice;
+  using luciole::ArchiveService;
+  if (!m_page.popupAvailable()) {
+    return;
+  }
+  if (m_linkDialog) {
+    const auto* job = m_page.jobs().find(m_linkDialog->job);
+    const auto pending = job ? job->service<ArchiveService>().linkRequest() : nullptr;
+    if (!pending || pending->id != m_linkDialog->request) {
+      m_linkDialog.reset();
+      m_page.dismissPopup();
+    }
+    return;
+  }
+  if (m_page.popupSurface()) {
+    return;
+  }
+  auto* job = m_page.jobs().oldest([](const OperationJob& candidate) {
+    return candidate.kind() == JobKind::Archive && candidate.service<ArchiveService>().linkRequest();
+  });
+  if (!job) {
+    return;
+  }
+  const auto request = job->service<ArchiveService>().linkRequest();
+  const PendingDialog active{job->id(), request->id};
+  const auto choose = [this, active](ArchiveLinkChoice choice) {
+    auto* owner = m_page.jobs().find(active.job);
+    if (owner && owner->service<ArchiveService>().resolveLinks(active.request, choice)) {
+      m_linkDialog.reset();
+      m_page.dismissPopup();
+    }
+  };
+  const auto cancel = [this] { m_page.dismissPopup(); };
+  const float width = m_page.dialogWidth(DialogWidth::Small) - 24.0F;
+  const auto plain = [](Label& label) { label.setUseMarkup(false); };
+  Label* detail = nullptr;
+  Label* position = nullptr;
+  Button* skip = nullptr;
+  Button* next = nullptr;
+  const bool multiple = request->links.size() > 1;
+  auto root = ui::column(
+      {.align = FlexAlign::Stretch},
+      luciole::dialogHeader(i18n::tr("archive.link.review-title"), "alert-triangle", cancel),
+      ui::label(
+          {.text = request->catalog->source.displayName().value_or(i18n::tr("archive.action.label")),
+           .maxWidth = width,
+           .maxLines = 1,
+           .configure = plain}
+      ),
+      ui::label({.text = i18n::tr("archive.link.review-hint"), .maxWidth = width, .maxLines = 4}),
+      ui::label(
+          {.out = &detail, .fontSize = Style::fontSizeCaption, .maxWidth = width, .maxLines = 3, .configure = plain}
+      ),
+      ui::row(
+          {.align = FlexAlign::Center,
+           .justify = FlexJustify::Center,
+           .gap = Style::spaceSm,
+           .visible = multiple,
+           .participatesInLayout = multiple},
+          ui::label({.out = &position, .fontSize = Style::fontSizeCaption}),
+          ui::button({.out = &next, .text = i18n::tr("archive.link.next"), .variant = ButtonVariant::Ghost})
+      ),
+      ui::separator({}),
+      // Keep restoration away from the Extract button in the preceding dialog.
+      ui::row(
+          {.align = FlexAlign::Center, .justify = FlexJustify::Center, .gap = Style::spaceSm},
+          ui::button(
+              {.text = i18n::tr("archive.link.restore"),
+               .variant = ButtonVariant::Default,
+               .onClick = [choose] { choose(ArchiveLinkChoice::Restore); }}
+          ),
+          ui::button({.text = i18n::tr("common.cancel"), .variant = ButtonVariant::Default, .onClick = cancel}),
+          ui::button(
+              {.out = &skip,
+               .text = i18n::tr("archive.link.skip"),
+               .variant = ButtonVariant::Primary,
+               .onClick = [choose] { choose(ArchiveLinkChoice::Skip); }}
+          )
+      )
+  );
+  const auto show = [request, detail, position](std::size_t index) {
+    const auto& entry = request->catalog->entries[request->links[index]];
+    detail->setText(luciole::filenameDisplayText(entry.path) + " → " + luciole::filenameDisplayText(entry.link));
+    position->setText(i18n::tr("archive.link.position", "index", index + 1, "total", request->links.size()));
+  };
+  show(0);
+  next->setOnClick([show, index = std::size_t{0}, count = request->links.size()] mutable {
+    index = (index + 1) % count;
+    show(index);
+  });
+  luciole::applyDialogStyle(*root);
+  m_page.showDialog(std::move(root), DialogWidth::Small);
+  if (!m_page.popupSurface()) {
+    job->cancel();
+    return;
+  }
+  m_linkDialog = active;
+  m_page.activePopup().bind(ActivePopup::Kind::ArchiveLinks, [this] {
+    if (const auto pending = std::exchange(m_linkDialog, std::nullopt)) {
+      if (auto* owner = m_page.jobs().find(pending->job)) {
+        const auto current = owner->service<ArchiveService>().linkRequest();
+        if (current && current->id == pending->request) {
+          owner->cancel();
+        }
+      }
+    }
+  });
+  m_page.popupDispatcher().setFocus(skip->inputArea());
 }
 
 void ArchiveController::deferClose() {

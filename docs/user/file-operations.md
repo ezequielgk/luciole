@@ -24,15 +24,11 @@ When copying or moving to removable storage or mounted network shares, progress 
 
 A move between separate mount points can require copying and then removing the original, even when both folders are on the same drive. Luciole finishes writing and rechecks the destination before removing the copied sources. If the copy changed or disappeared, check both locations in the partial transfer report. Recursive removal stops at mounted folders, including bind mounts.
 
-On NTFS-3G, use **Keep Both** or **Skip** when a file already exists. You can also merge folders. If the mount cannot safely replace an item, Luciole leaves it untouched. New folders can appear one entry at a time. If copying stops partway through, check the destination shown in File Operations.
+Some mounts, such as NTFS-3G, NFS and many FUSE drives, do not support the atomic rename Luciole uses to place items without overwriting anything. On those mounts Luciole first reserves the new name with an empty placeholder, which fails if the name is taken, then renames the item over it. Copy, move, rename, create, Trash and their Undo work as usual. Replacing an existing item is not possible there: use **Keep Both** or **Skip**, or merge folders.
 
 On NTFS, FAT and exFAT drives, Luciole renames items whose names those filesystems do not allow. It replaces `\ : * ? " < > |` and control characters with `_`, replaces a final dot with `_` and drops trailing spaces, so `02:11` arrives as `02_11`.
 
-Moves to an NTFS-3G drive from another drive have no Undo: Luciole copies the items, checks the copy, then removes the originals.
-
 Undo and Redo check the contents of copied NTFS-3G folders. Changes to the filesystem's directory index size alone do not invalidate history. Edits to files or folder contents still do.
-
-On some FUSE mounts, Luciole needs hard links to copy a folder without overwriting existing files. Luciole checks for support before creating the destination folder. If the check fails, choose another destination or a mount that supports hard links.
 
 To copy paths as text, use **Copy Location**: **Path** (`Ctrl+Alt+C`) or **URI** (`Ctrl+Alt+U`). Several items are separated by newlines. To change these shortcuts, see [keybinds](keybinds.md).
 
@@ -106,6 +102,8 @@ Choose **Regex** to replace every match of an ECMAScript regular expression. In 
 ## File Operations popover
 
 The toolbar **File Operations** button shows a busy glyph while jobs run, with a thin bar along its bottom edge while every running job's progress is known; its tooltip names the job or counts the active ones. Open it, or use **File Operations** in the main menu, to see every tab and window of this Luciole inline: progress bar and percentage, bytes transferred, transfer speed, file counts, remaining time, current item, pending decisions and results. Copy and move jobs measure their sources first across local folders, phones and cameras, mounted network shares and remote locations, falling back to a lower bound if a large remote tree hits the scan limit. A move that stays on the same drive renames the folder instead of copying it, and jobs with no byte payload (such as creating links) track item progress once multiple items complete or omit the bar for a single item. Extract and Compress jobs measure against the archive listing and the source files, showing byte and entry totals whenever they are knowable, see [archives](archives.md).
+
+A copy, move, trash, restore or extraction started while another job runs in the same tab waits in that tab's queue and starts on its own when the jobs before it finish. A paused job, or one waiting for an answer, holds up its own tab only; other tabs and windows keep working. While Undo or Redo runs, every tab's queue waits for it. The row of a waiting job shows **Queued** and the item names, and **Cancel** on it removes the job without starting it. A drive cannot be removed while a queued job still needs it.
 
 Running rows show their actions as icons; hover one for its name.
 
