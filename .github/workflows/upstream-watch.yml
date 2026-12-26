@@ -86,14 +86,17 @@ jobs:
           fi
 
           # The newest tracking issue remembers which release was already reported.
-          last_release="$(gh issue list --label "$ISSUE_LABEL" --state all --limit 100 --json body \
-            --jq '.[] | (.body // "")' \
-            | grep -o 'upstream-release: [^ ]*' | head -n 1 | awk '{print $2}' || true)"
-          last_head="$(gh issue list --label "$ISSUE_LABEL" --state all --limit 100 --json body \
-            --jq '.[] | (.body // "")' \
-            | grep -o 'upstream-head: [0-9a-f]\{7,40\}' | head -n 1 | awk '{print $2}' || true)"
-          last_issue="$(gh issue list --label "$ISSUE_LABEL" --state all --limit 1 --json number \
-            --jq '.[0].number // ""' | head -n 1)"
+          # Always query this repository explicitly: the checkout has an `upstream`
+          # remote too, and gh otherwise resolves to noctalia-dev/luciole and never
+          # sees the tracking issues, which made every run open a duplicate.
+          tracking_issues="$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$ISSUE_LABEL" \
+            --state all --limit 100 --json number,createdAt,body \
+            --jq 'sort_by(.createdAt) | reverse | .[] | "\(.number)\t" + ((.body // "") | gsub("\n"; " "))' \
+            2>/dev/null || true)"
+          reported_releases="$(grep -o 'upstream-release: [^ ]*' <<<"$tracking_issues" | awk '{print $2}' || true)"
+          last_release="$(head -n 1 <<<"$reported_releases" || true)"
+          last_head="$(grep -o 'upstream-head: [0-9a-f]\{7,40\}' <<<"$tracking_issues" | head -n 1 | awk '{print $2}' || true)"
+          last_issue="$(head -n 1 <<<"$tracking_issues" | cut -f1 || true)"
 
           if [[ -n "$release_tag" ]]; then
             # Peel the tag so the issue can tell whether the fork already merged it.
@@ -129,7 +132,7 @@ jobs:
           ahead="$(git rev-list --count "$upstream_head" "^$origin_head")"
 
           notify=false
-          if [[ -n "$release_tag" && "$release_tag" != "$last_release" ]]; then
+          if [[ -n "$release_tag" ]] && ! grep -qx "$release_tag" <<<"$reported_releases"; then
             notify=true
           fi
           if [[ -n "$release_tag" && "$FORCE" == "true" ]]; then
